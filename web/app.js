@@ -9,6 +9,8 @@ const logos = new Map([["agy", "/icons/antigravity.svg"], ["codex", "/icons/code
                        ["claude code", "/icons/claude-code.png"]]);
 const stream = $("#stream");
 const input = $("#message");
+const firstSpeaker = $("#first");
+const speakerMenu = $("#speaker-menu");
 const narrow = matchMedia("(max-width: 680px)");
 const clock = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
 const dayLabel = new Intl.DateTimeFormat("zh-CN", {month: "long", day: "numeric", weekday: "short"});
@@ -53,6 +55,50 @@ function agentName(id) {
   return names.get(id) || id;
 }
 
+function speakerIdentity(id) {
+  const label = element("span", "speaker-identity");
+  if (id) label.append(avatar(id));
+  label.append(element("span", "speaker-name", id ? agentName(id) : "请选择参与者"));
+  return label;
+}
+
+function positionSpeakerMenu() {
+  if (speakerMenu.hidden) return;
+  const rect = firstSpeaker.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const top = viewport?.offsetTop || 0;
+  const above = rect.top - top - 14;
+  const below = top + (viewport?.height || window.innerHeight) - rect.bottom - 14;
+  speakerMenu.style.removeProperty("--menu-space");
+  const opensAbove = below < speakerMenu.offsetHeight && above > below;
+  speakerMenu.classList.toggle("above", opensAbove);
+  speakerMenu.style.setProperty("--menu-space", Math.max(0, opensAbove ? above : below) + "px");
+}
+
+function openSpeakerMenu(focusId = selected[0]) {
+  const rows = choices.filter(agent => selected.includes(agent.id)).map(({id}) => {
+    const row = element("button", "speaker-option");
+    row.type = "button";
+    row.tabIndex = -1;
+    row.value = id;
+    row.setAttribute("role", "menuitemradio");
+    row.setAttribute("aria-checked", String(id === selected[0]));
+    row.append(speakerIdentity(id));
+    if (id === selected[0]) row.append(icon("check"));
+    return row;
+  });
+  speakerMenu.replaceChildren(...rows);
+  speakerMenu.hidden = false;
+  firstSpeaker.setAttribute("aria-expanded", "true");
+  positionSpeakerMenu();
+  (rows.find(row => row.value === focusId) || speakerMenu.querySelector('[aria-checked="true"]')).focus();
+}
+
+function closeSpeakerMenu() {
+  speakerMenu.hidden = true;
+  firstSpeaker.setAttribute("aria-expanded", "false");
+}
+
 function drawChoices() {
   const roster = document.createDocumentFragment(), examples = document.createDocumentFragment();
   for (const agent of choices) {
@@ -84,9 +130,12 @@ function drawChoices() {
 function selectMembers(ids) {
   selected = ids.filter(id => choices.some(agent => agent.id === id));
   for (const box of $("#participants").querySelectorAll("input")) box.checked = selected.includes(box.value);
-  $("#first").replaceChildren(...selected.map(id => new Option(agentName(id) + " 先发言", id)));
-  $("#first").disabled = selected.length < 2;
-  if (!selected.length) $("#first").add(new Option("请选择参与者", ""));
+  firstSpeaker.disabled = selected.length < 2;
+  firstSpeaker.replaceChildren(speakerIdentity(selected[0]));
+  if (selected.length) firstSpeaker.append(element("span", "speaker-suffix", "先发言"));
+  if (!firstSpeaker.disabled) firstSpeaker.append(icon("down"));
+  if (firstSpeaker.disabled) closeSpeakerMenu();
+  else if (!speakerMenu.hidden) openSpeakerMenu(document.activeElement.value);
   updateInput();
 }
 
@@ -339,6 +388,7 @@ async function watch(signal) {
 }
 
 function openRoute() {
+  closeSpeakerMenu();
   drafts.set(roomId, input.value);
   controller?.abort();
   controller = new AbortController();
@@ -377,10 +427,56 @@ $("#participants").addEventListener("change", event => {
   selectMembers(box.checked ? [...selected, box.value] : selected.filter(id => id !== box.value));
   selections.set(roomId, [...selected]);
 });
-$("#first").addEventListener("change", event => {
-  selectMembers([event.target.value, ...selected.filter(id => id !== event.target.value)]);
-  selections.set(roomId, [...selected]);
+firstSpeaker.addEventListener("click", () => {
+  if (speakerMenu.hidden) openSpeakerMenu();
+  else closeSpeakerMenu();
 });
+firstSpeaker.addEventListener("keydown", event => {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    openSpeakerMenu();
+  }
+});
+speakerMenu.addEventListener("click", event => {
+  const row = event.target.closest(".speaker-option");
+  if (!row) return;
+  closeSpeakerMenu();
+  selectMembers([row.value, ...selected.filter(id => id !== row.value)]);
+  selections.set(roomId, [...selected]);
+  firstSpeaker.focus({preventScroll: true});
+});
+speakerMenu.addEventListener("keydown", event => {
+  const row = event.target;
+  let next;
+  switch (event.key) {
+    case "ArrowDown": next = row.nextElementSibling || speakerMenu.firstElementChild; break;
+    case "ArrowUp": next = row.previousElementSibling || speakerMenu.lastElementChild; break;
+    case "Home": next = speakerMenu.firstElementChild; break;
+    case "End": next = speakerMenu.lastElementChild; break;
+    case "Escape":
+    case "Tab":
+      if (event.key === "Escape") event.preventDefault();
+      closeSpeakerMenu();
+      firstSpeaker.focus({preventScroll: true});
+      return;
+    default:
+      if (event.key.length !== 1 || !event.key.trim() || event.ctrlKey || event.metaKey || event.altKey) return;
+      const rows = [...speakerMenu.children], after = rows.indexOf(row) + 1;
+      next = rows.slice(after).concat(rows.slice(0, after)).find(option =>
+        agentName(option.value).toLowerCase().startsWith(event.key.toLowerCase()));
+  }
+  if (next) {
+    event.preventDefault();
+    next.focus();
+  }
+});
+function dismissSpeakerMenu(event) {
+  if (!speakerMenu.hidden && !firstSpeaker.parentElement.contains(event.target)) closeSpeakerMenu();
+}
+document.addEventListener("pointerdown", dismissSpeakerMenu);
+document.addEventListener("focusin", dismissSpeakerMenu);
+window.addEventListener("resize", positionSpeakerMenu);
+window.visualViewport?.addEventListener("resize", positionSpeakerMenu);
 input.addEventListener("input", () => { updateInput(); showError(""); });
 let compositionEnd = -Infinity;
 input.addEventListener("compositionend", () => { compositionEnd = performance.now(); });

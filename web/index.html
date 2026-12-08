@@ -19,7 +19,6 @@
     <symbol id="i-menu" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
     <symbol id="i-arr" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
-    <symbol id="i-route" viewBox="0 0 24 24"><path d="M4 8h15l-3-3m4 11H5l3 3"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
     <symbol id="i-retry" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 .7 7M4 5v5h5"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V3H3v13h5"/></symbol>
@@ -57,10 +56,10 @@
             <label class="sr-only" for="message">讨论内容</label>
             <textarea id="message" rows="2" maxlength="32000" placeholder="输入你想讨论的问题…" enterkeyhint="send"></textarea>
             <div class="composer-tools">
-                <label class="first-speaker" title="选择先发言的 Agent"><svg class="ico"><use href="#i-route"/></svg>
-                  <select id="first" aria-label="先发言的 Agent"></select>
-                  <svg class="ico caret"><use href="#i-down"/></svg>
-                </label>
+              <div class="first-speaker">
+                <button type="button" id="first" aria-haspopup="menu" aria-controls="speaker-menu" aria-expanded="false" disabled>请选择参与者</button>
+                <div id="speaker-menu" class="speaker-menu" role="menu" aria-label="先发言的 Agent" hidden></div>
+              </div>
               <button id="send" class="send" type="submit" disabled title="Enter 发送，Shift+Enter 换行"><span>发送</span><svg class="ico"><use href="#i-arr"/></svg></button>
             </div>
           </form>

@@ -18,12 +18,12 @@
 * { box-sizing: border-box; }
 [hidden], .symbols { display: none !important; }
 body { margin: 0; }
-button, select, textarea { font: inherit; color: inherit; }
-button, select, a { -webkit-tap-highlight-color: transparent; }
+button, textarea { font: inherit; color: inherit; }
+button, a { -webkit-tap-highlight-color: transparent; }
 button { cursor: pointer; }
 button:disabled { cursor: default; }
 a { color: var(--green); text-underline-offset: .2em; }
-button:focus-visible, a:focus-visible, select:focus-visible, textarea:focus-visible {
+button:focus-visible, a:focus-visible, textarea:focus-visible {
   outline: 2px solid #417961; outline-offset: 4px;
 }
 button:active:not(:disabled) { transform: translateY(1px); }
@@ -101,11 +101,40 @@ button:active:not(:disabled) { transform: translateY(1px); }
 .composer textarea::placeholder { color: #70766c; }
 .composer textarea:focus-visible { outline: none; }
 .composer-tools { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 6px; }
-.first-speaker { display: inline-flex; align-items: center; gap: 6px; position: relative; min-width: 0; min-height: 35px; color: #4e5c50; }
-.first-speaker > .ico:first-child { width: 16px; height: 16px; pointer-events: none; position: absolute; left: 4px; }
-.first-speaker select { max-width: 100%; background: transparent; border: 0; appearance: none; cursor: pointer; font-size: 12px; padding: 8px 23px 8px 26px; border-radius: 5px; text-overflow: ellipsis; }
-.first-speaker select:hover { background: #eff1e7; }
-.first-speaker .caret { position: absolute; right: 4px; width: 13px; height: 13px; pointer-events: none; }
+.first-speaker { position: relative; display: flex; min-width: 0; max-width: 272px; }
+#first {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; min-height: 35px; padding: 5px 9px;
+  border: 1px solid transparent; border-radius: 8px; background: #f2f3ec; font-size: 13px; font-weight: 550;
+}
+#first:hover:not(:disabled), #first[aria-expanded="true"] { background: #eaf0e6; border-color: #ced9ca; }
+#first:focus-visible { outline-color: var(--green); outline-offset: 1px; }
+#first:disabled { background: transparent; color: var(--muted); }
+.speaker-identity { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.first-speaker .avatar { width: 22px; height: 22px; border-radius: 5px; font-size: 12px; }
+#first .avatar { width: 18px; height: 18px; }
+#first .speaker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.speaker-suffix { flex: none; color: var(--muted); font-size: 12px; font-weight: 400; }
+#first > .ico { width: 13px; height: 13px; color: var(--muted); }
+#first[aria-expanded="true"] > .ico { transform: rotate(180deg); }
+.speaker-menu {
+  position: absolute; z-index: 2; top: calc(100% + 6px); left: 0; width: max-content;
+  min-width: min(200px, calc(100vw - 64px)); max-width: min(272px, calc(100vw - 64px)); max-height: min(272px, var(--menu-space, 100vh));
+  padding: 5px; overflow-y: auto; overscroll-behavior: contain; scroll-padding: 5px;
+  border: 1px solid #d5dacf; border-radius: 12px; background: #fffefa;
+  box-shadow: 0 6px 20px rgb(32 43 37 / 10%), 0 1px 3px rgb(32 43 37 / 6%);
+}
+.speaker-menu.above { top: auto; bottom: calc(100% + 6px); }
+.speaker-option {
+  display: grid; grid-template-columns: minmax(0, 1fr) 16px; align-items: center; gap: 9px; width: 100%; min-height: 38px;
+  padding: 7px 10px; border: 0; border-radius: 7px; background: transparent; text-align: start; font-size: 13px; line-height: 1.45;
+}
+.speaker-option .speaker-name { min-width: 0; overflow-wrap: anywhere; }
+.speaker-option[aria-checked="true"] { background: #eaf1e7; color: var(--green); font-weight: 600; }
+.speaker-option > .ico { width: 16px; height: 16px; }
+.speaker-option:hover:not([aria-checked="true"]), .speaker-option:focus-visible:not([aria-checked="true"]) { background: #f1f2ec; }
+.speaker-option:focus-visible { outline: 2px solid #748e79; outline-offset: -2px; }
+.speaker-option:active:not(:disabled) { transform: none; }
+@media (pointer: coarse) { .speaker-option { min-height: 44px; } }
 .send { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 6px; min-height: 35px; border: 0; border-radius: 8px; padding: 0 13px; background: var(--green); color: white; font-size: 13px; font-weight: 600; }
 .send:hover:not(:disabled) { background: #1a4439; }
 .send:disabled { background: #e5e9df; color: #657164; }
