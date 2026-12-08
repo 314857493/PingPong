@@ -1,6 +1,6 @@
 # PingPong
 
-在 Codex 里说「请 agy 看看这个方案」，或从 agy 邀请 Codex。PingPong 把问题、讨论记录和项目目录交给对方的本机 CLI，将答复带回原会话。你也可以接入自己的 agent，或从网页发起讨论。
+PingPong 是本机多 Agent 讨论室。在网页勾选参与者，或在工作会话里说「请 agy、Claude Code 和我一起讨论这个方案」。每位都能读到之前的发言，彼此回应，最后由首位归纳共识和分歧。内置 agy 和 Codex，其他本机 CLI 可以自行注册。
 
 ## 快速开始
 
@@ -21,7 +21,7 @@ codex mcp add local_discussion -- "$(command -v python3)" "$PWD/peer.py" codex m
 agy mcp add local_discussion "$(command -v python3)" "$PWD/peer.py" agy mcp
 ```
 
-新开一个客户端会话即可点名邀请另一方。以后首次发出邀请时，PingPong 会自动启动本机服务。
+新开一个客户端会话即可点名邀请参与者。以后首次发出邀请时，PingPong 会自动启动本机服务。
 
 ## 在当前工作中使用
 
@@ -29,12 +29,13 @@ agy mcp add local_discussion "$(command -v python3)" "$PWD/peer.py" agy mcp
 | --- | --- |
 | agy | 请 Codex 一起看看这个方案，重点讨论回滚策略。 |
 | Codex | 请 agy 看一下当前项目，对这个改动给个第二意见。 |
+| 已接入 Claude Code 的会话 | 让 Codex、agy 和 Claude Code 一起讨论，先听 agy 的判断。 |
 | 任一端 | 在刚才那场讨论里追问一下，这个判断依赖什么前提？ |
 | 任一端 | 停止刚才那一轮。／让它从上次失败的步骤继续。 |
 
-发起方通过 `ask_peer` 把具体问题、相关背景及可选的项目绝对路径交给对方。被邀请的一方通过新的本机 CLI 会话作答，能看到房间里的共享记录。它沿用自己的登录和模型设置。项目讨论中，Codex 使用只读沙箱，agy 使用 plan 模式和终端沙箱。
+发起方通过 `ask_peer` 提供具体问题、相关背景及可选的项目绝对路径。每位参与者都能看到房间里的共享记录，通过新的本机 CLI 会话作答，沿用自己的登录和模型设置。项目讨论中，Codex 使用只读沙箱，agy 使用 plan 模式和终端沙箱。
 
-让双方一起讨论时，发起方会收到继续讨论的指引。它可以用同一 `room_id` 回应对方、追问影响结论的分歧，再用 `post_message` 写回结论。另一端通过 `list_rooms` 和 `read_room` 也能找到这段讨论。
+多人讨论时，用 `ask_peer` 的 `participants` 一次列出所有要发言的 ID，包括也要发言的发起方。第一位开题，其余人依次回应，再按相反顺序回到第一位总结。服务负责推进整场讨论。追问时可以复用 `room_id` 沿用原组，也可以明确邀请新的参与者。单独邀请一位时传 `target`。通过 `read_room` 可以查看每个人的原话。
 
 快答会直接返回。较长的答复带有轮次编号、当前发言方、排队或运行状态和自提交起的等待时间。客户端用 `wait_for_reply` 继续等待。停止监听后，房间里的发言仍可完成。需要中止发言时用 `stop_turn`，恢复时用 `retry_turn` 和原轮次编号。提交回执丢失时，桥接程序用同一请求编号自动重试一次。若连接仍不可用，返回可用于重发的 `request_id`。
 
@@ -63,7 +64,7 @@ python3 peer.py codex ask --to reviewer --workspace "$PWD" "这个方案有什�
 python3 peer.py reviewer ask --to agy "你怎么看这个取舍？"
 ```
 
-同一房间里省略邀请目标会沿用最近和自己讨论的那一位。全新话题中，agy 和 Codex 默认互邀，新接入的 agent 默认邀请 Codex。同一 ID 再次执行 `agents add` 会更新注册。执行 `python3 peer.py agents remove reviewer` 可取消注册，以往的发言仍能查看。
+单独邀请时，省略目标会沿用最近的讨论对象。三位及以上的群聊会沿用整组参与者。全新话题中，agy 和 Codex 默认互邀，新接入的 agent 默认邀请 Codex。同一 ID 再次执行 `agents add` 会更新注册。执行 `python3 peer.py agents remove reviewer` 可取消注册，以往的发言仍能查看。
 
 ## 在已经打开的会话里邀请
 
@@ -77,7 +78,11 @@ python3 /path/to/PingPong/peer.py codex ask --workspace "$PWD" "请从维护成�
 
 ## 在网页里讨论
 
-打开讨论室，输入议题后发送。默认由 agy 先说、Codex 回应，再由 agy 结合回应收束。输入框左下角可切换先发言的一方。接入更多 agent 后，也可以选择由谁回应。网页可以随时停止当前轮，也可以在同一房间补充新问题。两个窗口同时发言时，服务按房间顺序处理。
+新讨论默认勾选当前已注册的 Agent，可以取消勾选，也可以在输入框左下角指定谁先发言。选一位会收到直接答复。选三位时，发言顺序是 A → B → C → B → A，B 能回应 C 的意见，A 在最后总结。网页可以随时停止或续跑，已经完成的发言会保留。已将 Claude Code 注册为 `cc` 时，也可以从命令行发起同样的群聊。
+
+```sh
+python3 peer.py codex ask --participants agy,cc,codex "这个方案有什么分歧？请讨论后总结。"
+```
 
 消息保存在应用目录的 `.local/rooms.sqlite3`。服务仅监听本机回环地址。发言时，相关讨论内容会交给被调用的客户端及其模型服务。
 
@@ -91,8 +96,10 @@ macOS 上也可以双击 **启动 PingPong.command** 启动服务。如果移动
 python3 -m unittest discover -s tests -v
 ```
 
-两个客户端分别使用自己的非交互接口。[Codex 非交互模式](https://developers.openai.com/codex/noninteractive) · [agy 无头模式](https://antigravity.google/docs/cli/headless/)
+内置适配器使用各客户端的非交互接口。[Codex 非交互模式](https://developers.openai.com/codex/noninteractive) · [agy 无头模式](https://antigravity.google/docs/cli/headless/)
 
 ## 许可证
 
 PingPong 使用 [MIT 许可证](LICENSE)。
+
+参与者图标用于标识相应产品，品牌标识归各权利人所有。Antigravity 使用 Google 发布的全彩图标，Codex 使用 OpenAI 桌面应用的浅色图标，Claude Code 使用 Anthropic 发布的扩展图标。[Google Antigravity 品牌素材](https://antigravity.google/press/) · [OpenAI Codex](https://openai.com/codex/) · [Anthropic 的 Claude Code 扩展](https://marketplace.visualstudio.com/items?itemName=anthropic.claude-code)

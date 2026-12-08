@@ -2,9 +2,11 @@
 
 const $ = (selector) => document.querySelector(selector);
 const appName = $(".brand strong").textContent;
-const defaults = [{id: "agy", name: "agy", available: true}, {id: "codex", name: "Codex", available: true}];
-let choices = defaults, names = new Map([["you", "你"]]);
-let pair = ["agy", "codex"], catalogKey = "";
+let choices = [], names = new Map([["you", "你"]]);
+let selected = [], catalogKey = "";
+const selections = new Map();
+const logos = new Map([["agy", "/icons/antigravity.svg"], ["codex", "/icons/codex.png"],
+                       ["claude code", "/icons/claude-code.png"]]);
 const stream = $("#stream");
 const input = $("#message");
 const narrow = matchMedia("(max-width: 680px)");
@@ -34,10 +36,15 @@ function icon(name) {
 }
 
 function avatar(actor) {
-  const builtin = ["you", "agy", "codex"].includes(actor);
-  const mark = element("span", "avatar " + (builtin ? actor : "guest"));
+  const src = logos.get(actor) || logos.get(agentName(actor).toLowerCase());
+  const mark = element("span", "avatar " + (src ? "branded" : actor === "you" ? "you" : "guest"));
   mark.setAttribute("aria-hidden", "true");
-  if (builtin) mark.append(icon(actor === "you" ? "person" : actor));
+  if (src) {
+    const image = element("img");
+    image.alt = "";
+    image.src = src;
+    mark.append(image);
+  } else if (actor === "you") mark.append(icon("person"));
   else mark.textContent = Array.from(agentName(actor))[0]?.toUpperCase() || "·";
   return mark;
 }
@@ -46,22 +53,41 @@ function agentName(id) {
   return names.get(id) || id;
 }
 
-function selectPair(first, target) {
-  const ids = choices.map(agent => agent.id);
-  if (!ids.includes(first)) first = "agy";
-  if (!ids.includes(target) || target === first) target = first === "codex" ? "agy" : "codex";
-  pair = [first, target];
-  $("#first").replaceChildren(...choices.map(a => new Option(a.name + " 先发言", a.id)));
-  $("#target").replaceChildren(...choices.filter(a => a.id !== first).map(a => new Option(a.name + " 回应", a.id)));
-  $("#first").value = first;
-  $("#target").value = target;
-  $("#target-field").hidden = choices.length <= 2;
-  const title = agentName(first) + " 和 " + agentName(target);
-  $(".pair").setAttribute("aria-label", title + "双向讨论");
-  document.querySelectorAll(".pair .participant").forEach((node, index) => {
-    node.replaceChildren(avatar(pair[index]), element("span", "", agentName(pair[index])));
-  });
-  $("#intro-pair").textContent = "给出一个议题，让 " + title + " 轮流说说看法。";
+function drawChoices() {
+  const roster = document.createDocumentFragment(), examples = document.createDocumentFragment();
+  for (const agent of choices) {
+    const label = element("label", "agent-choice");
+    const checkbox = element("input");
+    checkbox.type = "checkbox";
+    checkbox.value = agent.id;
+    const mark = avatar(agent.id);
+    const tick = element("span", "choice-tick");
+    tick.append(icon("check"));
+    mark.append(tick);
+    label.append(checkbox, mark, element("span", "choice-name", agent.name));
+    roster.append(label);
+
+    const example = element("div", "example"), heading = element("div", "example-title");
+    heading.append(avatar(agent.id), element("h2", "", "在 " + agent.name + " 里"));
+    const peers = choices.filter(a => a.id !== agent.id).slice(0, 2).map(a => a.name);
+    const line = element("div", "example-line"), copy = element("button", "icon-button copy");
+    copy.setAttribute("aria-label", "复制 " + agent.name + " 邀请示例");
+    copy.append(icon("copy"));
+    line.append(element("p", "", "请邀请 " + peers.join("、") + " 一起讨论这个方案，最后总结共识和分歧。"), copy);
+    example.append(heading, line);
+    examples.append(example);
+  }
+  $("#participants").replaceChildren(roster);
+  $("#client-examples").replaceChildren(examples);
+}
+
+function selectMembers(ids) {
+  selected = ids.filter(id => choices.some(agent => agent.id === id));
+  for (const box of $("#participants").querySelectorAll("input")) box.checked = selected.includes(box.value);
+  $("#first").replaceChildren(...selected.map(id => new Option(agentName(id) + " 先发言", id)));
+  $("#first").disabled = selected.length < 2;
+  if (!selected.length) $("#first").add(new Option("请选择参与者", ""));
+  updateInput();
 }
 
 function syncAgents(agents, room) {
@@ -71,16 +97,16 @@ function syncAgents(agents, room) {
     catalogKey = key;
     names = new Map([["you", "你"], ...agents.map(a => [a.id, a.name])]);
     choices = agents.filter(a => a.available);
+    drawChoices();
   }
-  if (room && room.id !== lastDisplay) {
-    const turn = room.turns.slice().reverse().find(t => t.actors.length);
-    if (turn) {
-      const speakers = turn.actors.length === 1 ? [turn.messages[0].actor, turn.actors[0]] : turn.actors;
-      selectPair(speakers[0], speakers[1]);
-      return;
-    }
+  let ids = selections.get(roomId);
+  if (!ids) {
+    const turn = room?.turns.slice().reverse().find(t => t.actors.length);
+    ids = turn ? [...new Set(turn.actors)] : choices.map(a => a.id);
+    const sender = turn?.messages[0]?.actor;
+    if (turn?.actors.length === 1 && sender !== "you" && !ids.includes(sender)) ids.unshift(sender);
   }
-  if (changed) selectPair(...pair);
+  if (changed || JSON.stringify(ids) !== JSON.stringify(selected)) selectMembers(ids);
 }
 
 async function api(path, options = {}) {
@@ -99,7 +125,7 @@ function post(path, data) {
 }
 
 function updateInput() {
-  $("#send").disabled = posting || !online || !input.value.trim();
+  $("#send").disabled = posting || !online || !selected.length || !input.value.trim();
   input.style.height = "auto";
   if (input.scrollHeight) input.style.height = Math.min(180, Math.max(50, input.scrollHeight)) + "px";
 }
@@ -201,7 +227,7 @@ function markdown(text) {
   return result;
 }
 
-function messageNode(message) {
+function messageNode(message, conclusion) {
   const article = element("article", "message");
   article.dataset.actor = message.actor;
   const column = element("div");
@@ -210,6 +236,7 @@ function messageNode(message) {
   const when = element("time", "", clock.format(timestamp));
   when.dateTime = timestamp.toISOString();
   header.append(element("strong", "", agentName(message.actor)), when);
+  if (conclusion) header.append(element("span", "conclusion", "讨论总结"));
   column.append(header, markdown(message.body));
   article.append(avatar(message.actor), column);
   return article;
@@ -222,7 +249,8 @@ function turnStatus(turn) {
                  stopped: "本轮已停止", failed: turn.error};
   const row = element("div", "turn-status " + turn.status);
   if (active) row.append(element("i", "activity-dot"));
-  row.append(element("span", "", label[turn.status]));
+  const progress = active && turn.actors.length > 1 ? " · " + (turn.step + 1) + "/" + turn.actors.length : "";
+  row.append(element("span", "", label[turn.status] + progress));
   const action = active ? "stop" : "retry";
   const button = element("button", "turn-action");
   button.type = "button";
@@ -242,7 +270,7 @@ function drawRoom(room) {
   $("#intro").hidden = Boolean(room);
   $(".workspace").dataset.empty = String(!room);
   $("#location").textContent = guide ? "客户端" : (room?.title || "讨论室");
-  document.title = (room?.title || (guide ? "客户端" : "本机讨论室")) + " · " + appName;
+  document.title = (room?.title || (guide ? "客户端" : "多 Agent 讨论室")) + " · " + appName;
   input.placeholder = room ? "继续讨论，或补充你的想法…" : "输入你想讨论的问题…";
   if (room?.workspace) {
     const project = element("p", "project-line");
@@ -257,7 +285,8 @@ function drawRoom(room) {
         previousDay = date.toDateString();
         content.append(element("div", "date-line", dayLabel.format(date)));
       }
-      content.append(messageNode(m));
+      const conclusion = turn.actors.length > 1 && turn.status === "done" && m === turn.messages[turn.messages.length - 1];
+      content.append(messageNode(m, conclusion));
     }
     if (turn.status !== "done") {
       content.append(turnStatus(turn));
@@ -292,7 +321,7 @@ async function watch(signal) {
       if (!online) connection(true);
       if (!data.unchanged) {
         roomList = data.rooms;
-        syncAgents(data.agents || defaults, data.room);
+        syncAgents(data.agents, data.room);
         drawHistory();
         drawRoom(data.room);
       }
@@ -323,6 +352,7 @@ function openRoute() {
   drawRoom(null);
   drawHistory();
   input.value = drafts.get(roomId) || "";
+  online = false;
   showError("");
   updateInput();
   watch(controller.signal);
@@ -342,11 +372,15 @@ document.addEventListener("keydown", event => {
     setDrawer(false); $("#mobile-menu").focus();
   }
 });
-$("#first").addEventListener("change", event => {
-  const first = event.target.value;
-  selectPair(first, first === pair[1] ? pair[0] : pair[1]);
+$("#participants").addEventListener("change", event => {
+  const box = event.target;
+  selectMembers(box.checked ? [...selected, box.value] : selected.filter(id => id !== box.value));
+  selections.set(roomId, [...selected]);
 });
-$("#target").addEventListener("change", event => selectPair(pair[0], event.target.value));
+$("#first").addEventListener("change", event => {
+  selectMembers([event.target.value, ...selected.filter(id => id !== event.target.value)]);
+  selections.set(roomId, [...selected]);
+});
 input.addEventListener("input", () => { updateInput(); showError(""); });
 let compositionEnd = -Infinity;
 input.addEventListener("compositionend", () => { compositionEnd = performance.now(); });
@@ -362,10 +396,9 @@ $("#composer").addEventListener("submit", async event => {
   event.preventDefault();
   if ($("#send").disabled) return;
   const sourceRoom = roomId, message = input.value.trim();
-  const [first, target] = pair;
   let pending = pendingSends.get(sourceRoom);
-  if (!pending || pending.message !== message || pending.first !== first || pending.target !== target) {
-    pending = {room_id: sourceRoom, message, first, target, request_id: crypto.randomUUID()};
+  if (!pending || pending.message !== message || JSON.stringify(pending.participants) !== JSON.stringify(selected)) {
+    pending = {room_id: sourceRoom, message, participants: [...selected], request_id: crypto.randomUUID()};
     pendingSends.set(sourceRoom, pending);
   }
   posting = true;
@@ -373,6 +406,7 @@ $("#composer").addEventListener("submit", async event => {
   try {
     const turn = await post("/api/turns", pending);
     pendingSends.delete(sourceRoom);
+    if (JSON.stringify(selections.get(sourceRoom)) === JSON.stringify(pending.participants)) selections.delete(sourceRoom);
     if (roomId === sourceRoom && !guide) {
       if (input.value.trim() === message) input.value = "";
       if (!sourceRoom) window.location.hash = "room/" + turn.room_id;

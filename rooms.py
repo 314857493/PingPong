@@ -155,29 +155,44 @@ class Rooms:
                 row = self.turn_row(turn_id)
             return self.turn_view(row)
 
-    def last_partner(self, room_id, speaker):
+    def last_discussion(self, room_id, speaker):
         turns = self.db.execute("""
             SELECT t.plan, (SELECT actor FROM messages WHERE turn_id=t.id ORDER BY id LIMIT 1) AS sender
             FROM turns t WHERE t.room_id=? AND t.plan!='[]' ORDER BY t.id DESC
         """, (room_id,))
+        recent_group = (None, [])
         for turn in turns:
-            participants = [turn["sender"], *json.loads(turn["plan"])]
-            if speaker in participants:
-                partner = next((p for p in participants if p not in (speaker, "you")), None)
-                if partner is not None:
-                    return partner
-        return None
+            plan = json.loads(turn["plan"])
+            if speaker == "you" or speaker == turn["sender"] or speaker in plan:
+                return turn["sender"], plan
+            if not recent_group[1] and len(set(plan)) >= 3:
+                recent_group = (turn["sender"], plan)
+        return recent_group
 
     def plan_for(self, payload, actor, room_id, saved):
         if payload.get("note"):
             return []
+        members = payload.get("participants")
+        if members is not None:
+            if payload.get("target") is not None or payload.get("first") is not None:
+                raise Problem("participants 按发言顺序列出所有人，请单独使用。")
+            if not isinstance(members, list) or not members or not all(isinstance(p, str) and p for p in members):
+                raise Problem("请至少选择一位已注册的 Agent。")
+            if len(set(members)) != len(members):
+                raise Problem("参与者名单中的每个 Agent 只需出现一次。")
+            # Everyone hears the opening exchange. Earlier speakers then get to
+            # respond to later voices, and the opener writes the conclusion.
+            return members + list(reversed(members[:-1]))
         first = payload.get("first", "agy") if actor == "you" else actor
         target = payload.get("target")
         if target is None:
-            if saved:
-                target = saved[1] if len(saved) == 3 else saved[0]
-            elif room_id:
-                target = self.last_partner(room_id, first)
+            if saved and "first" not in payload:
+                return saved
+            sender, prior = (actor, saved) if saved else self.last_discussion(room_id, payload.get("first", actor))
+            continuing_group = len(set(prior)) >= 3 or (len(prior) > 1 and sender != "you")
+            if prior and "first" not in payload and (continuing_group or actor == sender == "you"):
+                return prior
+            target = next((p for p in [sender, *prior] if p and p not in (first, "you")), None)
             if target is None:
                 target = "agy" if first == "codex" else "codex"
         return [first, target, first] if actor == "you" else [target]
@@ -220,8 +235,8 @@ class Rooms:
             for key in (plan if actor == "you" else [actor, *plan]):
                 if not isinstance(key, str) or key not in agents or agents[key].command is None:
                     raise Problem(f"未注册的 agent {key}。可用 list_agents 查看可邀请的身份。")
-            if plan and (plan[0] == actor or (len(plan) == 3 and plan[0] == plan[1])):
-                raise Problem("请选择两位不同的 agent。")
+            if (len(plan) == 1 and plan[0] == actor) or (len(plan) > 1 and plan[0] == plan[1]):
+                raise Problem("请选择不同的发言者。")
             if workspace and not Path(workspace).is_dir():
                 raise Problem("找不到该项目目录，请传入本机上已有的绝对路径。")
             created = now()
@@ -281,10 +296,22 @@ class Rooms:
                 workspace = row["workspace"] or str(self.empty_workspace)
                 # Queued questions from other windows cannot leak into this earlier turn.
                 history = self.db.execute("""
-                    SELECT m.turn_id,m.actor,m.body FROM messages m JOIN turns t ON t.id=m.turn_id
+                    SELECT m.id,m.turn_id,m.actor,m.body FROM messages m JOIN turns t ON t.id=m.turn_id
                     WHERE t.room_id=? AND t.id<=? ORDER BY t.id DESC,m.id DESC LIMIT 150
                 """, (room_id, turn_id)).fetchall()[::-1]
-                stage = "peer" if len(plan) == 1 else ("first", "respond", "close")[step]
+                if len(history) == 150 and history[0]["turn_id"] == turn_id:
+                    opening = self.db.execute("SELECT id,turn_id,actor,body FROM messages WHERE turn_id=? ORDER BY id LIMIT 1",
+                                              (turn_id,)).fetchone()
+                    if opening["id"] != history[0]["id"]:
+                        history.insert(0, opening)
+                if len(plan) == 1:
+                    stage = "peer"
+                elif step == 0:
+                    stage = "first"
+                elif step == len(plan) - 1:
+                    stage = "close"
+                else:
+                    stage = "respond"
                 agents = self.registry.all()
                 invocation = Invocation(agents)
                 self.active[turn_id] = invocation
@@ -292,7 +319,7 @@ class Rooms:
                     self.db.execute("UPDATE turns SET status='running' WHERE id=?", (turn_id,))
                 self.publish()
             try:
-                answer = invocation.run(actor, prompt_for(actor, history, stage, agents), workspace)
+                answer = invocation.run(actor, prompt_for(actor, history, stage, agents, plan), workspace)
                 error = ""
             except (OSError, RuntimeError, ValueError) as exc:
                 answer, error = "", str(exc)

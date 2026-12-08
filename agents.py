@@ -12,39 +12,42 @@ from local import APP_NAME, executable
 from registry import BUILTINS
 
 
-def prompt_for(actor, transcript, stage, agents=BUILTINS):
+def prompt_for(actor, transcript, stage, agents=BUILTINS, speakers=()):
     names = {key: agent.name for key, agent in agents.items()}
-    names["you"] = "你"
-    # Reserve the current invitation even if two very long replies follow it.
+    names["you"] = "用户"
+    # Keep the invitation and a share of the context for each speaker's latest reply.
     question_index = next(i for i, item in enumerate(transcript)
                           if item["turn_id"] == transcript[-1]["turn_id"])
     question = transcript[question_index]
     selected = {question_index: {"发言人": names.get(question["actor"], question["actor"]), "内容": question["body"]}}
     remaining = 48000 - len(question["body"]) - 40
-    for i in reversed(range(len(transcript))):
-        if i == question_index:
-            continue
+    latest = {transcript[i]["actor"]: i for i in range(question_index + 1, len(transcript))}
+    priority = set(latest.values())
+    order = sorted(priority, reverse=True) + [i for i in reversed(range(len(transcript)))
+                                               if i != question_index and i not in priority]
+    omission = "\n[…篇幅已缩略…]\n"
+    for position, i in enumerate(order):
         item = transcript[i]
         text = item["body"]
-        if len(text) > remaining:
-            if remaining > 600:
-                half = (remaining - 20) // 2
-                text = text[:half] + "\n[…篇幅已缩略…]\n" + text[-half:]
-            else:
-                break
+        budget = remaining // max(1, len(priority) - position) - 40
+        if budget <= len(omission) + 2:
+            break
+        if len(text) > budget:
+            half = (budget - len(omission)) // 2
+            text = text[:half] + omission + text[-half:]
         selected[i] = {"发言人": names.get(item["actor"], item["actor"]), "内容": text}
         remaining -= len(text) + 40
-        if remaining <= 0:
-            break
     guidance = {
-        "first": "请先就最新议题给出你的意见，让另一位可以具体回应。",
-        "respond": "请回应前一位的具体意见，指出你认同、补充或有分歧的地方。",
-        "close": "请结合对方刚刚的回应，简洁收束共识和仍待决定的问题。",
+        "first": "请围绕议题提出具体判断，留下值得其他参与者讨论的问题。",
+        "respond": "请结合上文，点名回应其他参与者的具体论点。补充证据或指出分歧，避免重复已经说过的内容。",
+        "close": "请结合各位的实际发言给出结论，说明达成的共识，并列出仍有实质分歧的问题。",
         "peer": "同伴邀请你参与讨论，请直接回答同伴最新的问题。",
     }[stage]
+    roster = "、".join(names.get(key, key) for key in dict.fromkeys(speakers))
+    participants = f"本轮发言者为{roster}。" if len(set(speakers)) > 1 else ""
     return (
-        f"你是 {names.get(actor, actor)}，正在本机的 {APP_NAME} 讨论室发言。{guidance}\n"
-        "结合共享记录作答，沿用提问语言。项目相关时可以只读检查当前工作目录。"
+        f"你是 {names.get(actor, actor)}，正在本机的 {APP_NAME} 讨论室发言。{participants}{guidance}\n"
+        "结合共享记录作答，沿用提问语言与篇幅要求。项目相关时可以只读检查当前工作目录。"
         "本轮任务是讨论，请勿修改文件、执行有副作用的操作或再次调用邀请工具。"
         "你的最终答复会自动送达，不需要写署名或复述题目。\n"
         "以下为讨论记录，按先后排列。\n"

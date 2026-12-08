@@ -30,8 +30,10 @@ WORKSPACE = text_arg("本次讨论涉及项目时传入绝对路径。通用讨�
 TURN = {"type": "integer", "minimum": 1, "description": "ask_peer 已返回的 turn_id。"}
 REQUEST_ID = text_arg("提交回执丢失时复用原 request_id 和原参数。新发言可省略。")
 TARGET = text_arg("被邀请的 agent ID，可用 list_agents 查询。点名时传入，追问同一位可省略。")
+PARTICIPANTS = {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": True,
+                "description": "群聊中所有实际发言者的 ID，第一位开题并总结。你也参加时包含自己的 ID。与 target 二选一。"}
 TRANSPORT_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)
-DISCUSS = ("用户希望一起讨论时，收到意见后请给出你自己的判断。若有影响结论的分歧或改动需要复核，"
+DISCUSS = ("单独邀请一位时，用户若希望一起讨论，收到意见后请给出你自己的判断。若有影响结论的分歧或改动需要复核，"
            "用同一 room_id 调用 ask_peer 继续讨论，通常聚焦一两轮。收敛后用 post_message 写回结论，再回复用户。")
 
 
@@ -41,10 +43,11 @@ def tool_list(actor):
     tools = [
         {"name": "ask_peer", "description":
          f"以 {actor} 身份邀请本机 agent 讨论、评审或给第二意见，将真实答复带回当前会话。"
-         "用户点名时用 target 指定该 agent。省略时优先沿用房间里的讨论对象。"
+         "点名一位用 target。多人一起聊时一次传入 participants，服务自动让各位交换意见、回应并总结。"
+         "沿用原群聊可只传 room_id 和新问题。"
          "新话题省略 room_id，后续讨论复用它。项目问题请传 workspace。"
          "若仍在进行，请主动调用 wait_for_reply，直到收到答复。" + DISCUSS,
-         "inputSchema": schema({"message": MESSAGE, "target": TARGET, "room_id": ROOM, "workspace": WORKSPACE,
+         "inputSchema": schema({"message": MESSAGE, "target": TARGET, "participants": PARTICIPANTS, "room_id": ROOM, "workspace": WORKSPACE,
                                 "request_id": REQUEST_ID}, ["message"])},
         {"name": "list_agents", "description": "列出本机可邀请的 agent 及其 ID。用 ID 指定 ask_peer 的 target。",
          "inputSchema": schema({})},
@@ -76,6 +79,8 @@ def result_view(turn):
     room_id = turn["room_id"]
     data = {"room_id": room_id, "turn_id": turn["id"], "status": turn["status"],
             "url": f"{URL}/#room/{room_id}"}
+    if len(turn["actors"]) > 1:
+        data["participants"] = list(dict.fromkeys(turn["actors"]))
     if turn["status"] == "done":
         last = turn["messages"][-1]
         data.update({"from": last["actor"], "reply": last["body"]})
@@ -123,8 +128,10 @@ def submit_message(actor, name, args, watch, first_wait):
     token = supplied if supplied and supplied.strip() else uuid.uuid4().hex
     payload = {"actor": actor, "message": args["message"], "workspace": args.get("workspace"),
                "room_id": args.get("room_id"), "note": name == "post_message", "request_id": token}
-    if name == "ask_peer" and args.get("target") is not None:
-        payload["target"] = args["target"]
+    if name == "ask_peer":
+        for key in ("target", "participants"):
+            if args.get(key) is not None:
+                payload[key] = args[key]
     ensure_server()
     for attempt in range(2):
         if watch is not None and watch.cancelled:
@@ -192,9 +199,9 @@ def rpc(actor, msg, watch=None):
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in versions else versions[0],
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "local_discussion", "title": APP_NAME, "version": "1.2.0"},
-                  "instructions": f"用户邀请另一方讨论时使用 ask_peer。你在 {APP_NAME} 里的身份是 {actor}。"
-                  "用户点名时先按需要通过 list_agents 查找 ID，再用 target 指定对方。"
+                  "serverInfo": {"name": "local_discussion", "title": APP_NAME, "version": "1.3.0"},
+                  "instructions": f"用户邀请 Agent 讨论时使用 ask_peer。你在 {APP_NAME} 里的身份是 {actor}。"
+                  "可用 list_agents 查 ID。邀请一位用 target，多人一起讨论用 participants 列出所有发言者。"
                   "请带上必要背景和项目目录。" + DISCUSS}
     elif method == "tools/list":
         result = {"tools": tool_list(actor)}
@@ -295,7 +302,9 @@ def main():
     parser.add_argument("--room")
     parser.add_argument("--turn", type=int)
     parser.add_argument("--request-id")
-    parser.add_argument("--to", dest="target", help="指定要邀请的 agent ID")
+    invite = parser.add_mutually_exclusive_group()
+    invite.add_argument("--to", dest="target", help="指定要邀请的 agent ID")
+    invite.add_argument("--participants", help="群聊全部发言者的 ID，用逗号分隔，首位开题并总结")
     options = parser.parse_intermixed_args()
     if options.actor == "start":
         ensure_server()
@@ -305,15 +314,17 @@ def main():
         ensure_server()
         if not any(a["id"] == options.actor for a in request("GET", "/api/agents")["agents"]):
             parser.error(f"未注册的 agent {options.actor}。可用 agents add 注册。")
-    if options.target is not None and options.action != "ask":
-        parser.error("--to 与 ask 一起使用。")
+    if (options.target is not None or options.participants is not None) and options.action != "ask":
+        parser.error("邀请名单与 ask 一起使用。")
     if options.action == "mcp":
         stdio(options.actor)
         return
     if options.action not in actions:
         parser.error("请选择一个操作。")
     name = actions[options.action]
+    members = [s.strip() for s in options.participants.split(",")] if options.participants is not None else None
     data = use_tool(options.actor, name, {"message": options.message, "room_id": options.room, "target": options.target,
+                                          "participants": members,
                                           "workspace": options.workspace, "turn_id": options.turn,
                                           "request_id": options.request_id}, first_wait=False)
     if data.get("status") == "pending":

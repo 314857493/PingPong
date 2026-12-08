@@ -102,6 +102,66 @@ class RegisteredAgents(unittest.TestCase):
         self.hub.work(turn["room_id"])
         self.assertEqual(self.hub.turn(turn["id"])["messages"][-1]["body"], "恢复成功")
 
+    def test_group_exchange_reads_earlier_speakers_and_resumes(self):
+        for key in ("reviewer", "scribe"):
+            self.manage("add", key, "--", "/bin/cat")
+        members = ["codex", "reviewer", "agy", "scribe"]
+        payload = {"actor": "codex", "participants": members, "request_id": "group", "message": "比较方案"}
+        turn = self.hub.submit(payload)
+        plan = ["codex", "reviewer", "agy", "scribe", "agy", "reviewer", "codex"]
+        self.assertEqual(turn["actors"], plan)
+        heard = []
+        interrupted = []
+
+        def reply(invocation, actor, prompt, cwd):
+            log = json.loads(prompt.split("以下为讨论记录，按先后排列。\n")[1])
+            self.assertEqual([m["内容"] for m in log], ["比较方案", *heard])
+            if actor == "scribe" and not interrupted:
+                interrupted.append(actor)
+                raise RuntimeError("中途退出")
+            self.assertEqual("给出结论" in prompt, len(heard) == len(plan) - 1)
+            heard.append(f"{actor} 的第 {len(heard) + 1} 条意见")
+            return heard[-1]
+
+        room = turn["room_id"]
+        with patch.object(rooms.Invocation, "run", reply):
+            self.hub.work(room)
+            self.assertEqual((self.hub.turn(turn["id"])["status"], self.hub.turn(turn["id"])["step"]), ("failed", 3))
+            self.hub.change_turn(turn["id"], "retry")
+            self.hub.work(room)
+        done = self.hub.turn(turn["id"])
+        self.assertEqual((done["status"], [m["actor"] for m in done["messages"][1:]]), ("done", plan))
+        follow = {"actor": "reviewer", "room_id": room, "message": "继续", "request_id": "follow"}
+        self.assertEqual(self.hub.submit(follow)["actors"], plan)
+        self.assertEqual(self.hub.submit({**follow, "target": "agy", "request_id": "one"})["actors"], ["agy"])
+        self.assertEqual(self.hub.submit(follow)["actors"], plan)
+        with self.assertRaises(rooms.Problem) as conflict:
+            self.hub.submit({**payload, "participants": list(reversed(members))})
+        self.assertEqual(conflict.exception.status, 409)
+
+    def test_group_membership_validation_and_small_groups(self):
+        def submit(members, **extra):
+            return self.hub.submit({"message": "讨论", "request_id": "form-" + str(members),
+                                    "participants": members, **extra})
+
+        for invalid in ([], ["agy", "agy"], ["you", "agy"], ["missing"], ["agy", {}], "agy"):
+            with self.assertRaises(rooms.Problem):
+                submit(invalid)
+        with self.assertRaises(rooms.Problem):
+            submit(["agy", "codex"], target="agy")
+        self.assertEqual(submit(["agy"])["actors"], ["agy"])
+        self.assertEqual(submit(["codex", "agy"])["actors"], ["codex", "agy", "codex"])
+
+    def test_group_context_preserves_the_question_and_each_recent_voice(self):
+        question = "请大家评审。" + "题" * 31000
+        transcript = [{"turn_id": 1, "actor": actor, "body": body} for actor, body in
+                      [("you", question), ("agy", "甲" * 40000), ("codex", "乙" * 40000), ("cc", "丙" * 40000)]]
+        prompt = rooms.prompt_for("agy", transcript, "close", speakers=["agy", "codex", "cc"])
+        items = json.loads(prompt.split("以下为讨论记录，按先后排列。\n")[1])
+        self.assertEqual(items[0], {"发言人": "用户", "内容": question})
+        self.assertEqual([item["发言人"] for item in items[1:]], ["agy", "Codex", "cc"])
+        self.assertLessEqual(sum(len(item["内容"]) for item in items), 48000)
+
 
 if __name__ == "__main__":
     unittest.main()
