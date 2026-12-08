@@ -1,0 +1,322 @@
+"""Persistent rooms and a single ordered response queue per room."""
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from agents import Invocation, prompt_for
+from local import DATA, private_dir
+from registry import Registry
+
+
+class Problem(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+def now():
+    return time.time_ns() // 1_000_000
+
+
+class Rooms:
+    def __init__(self):
+        private_dir()
+        self.empty_workspace = DATA / "empty-workspace"
+        self.empty_workspace.mkdir(exist_ok=True)
+        self.db = sqlite3.connect(DATA / "rooms.sqlite3", check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.registry = Registry(self.db)
+        self.db.executescript("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS rooms(
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace TEXT NOT NULL,
+                created INTEGER NOT NULL, updated INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS turns(
+                id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, room_id TEXT NOT NULL REFERENCES rooms(id),
+                plan TEXT NOT NULL, step INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL,
+                workspace TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS room_queue ON turns(room_id, status, id);
+            CREATE TABLE IF NOT EXISTS messages(
+                id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
+                actor TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS turn_messages ON messages(turn_id, id);
+        """)
+        with self.db:
+            # Keep the schema change and its historical backfill in the same transaction.
+            self.db.execute("BEGIN IMMEDIATE")
+            if "workspace" not in {col["name"] for col in self.db.execute("PRAGMA table_info(turns)")}:
+                self.db.execute("ALTER TABLE turns ADD COLUMN workspace TEXT NOT NULL DEFAULT ''")
+                self.db.execute("UPDATE turns SET workspace=(SELECT workspace FROM rooms WHERE id=turns.room_id)")
+            self.db.execute("UPDATE turns SET status='failed', error=? WHERE status='running'",
+                            ("本地服务在答复途中退出。可以从这一位继续。",))
+        self.changed = threading.Condition(threading.RLock())
+        self.generation = uuid.uuid4().hex[:12]
+        self.serial = 0
+        self.workers = set()
+        self.active = {}
+        self.closing = False
+        self.catalog_version = self.data_version()
+
+    def data_version(self):
+        return self.db.execute("PRAGMA data_version").fetchone()[0]
+
+    def version(self):
+        return f"{self.generation}.{self.serial}.{self.data_version()}"
+
+    def publish(self):
+        self.serial += 1
+        self.changed.notify_all()
+
+    def resume_queues(self):
+        with self.changed:
+            for row in self.db.execute("SELECT DISTINCT room_id FROM turns WHERE status='queued'").fetchall():
+                self.schedule(row["room_id"])
+
+    def schedule(self, room_id):
+        if room_id not in self.workers and not self.closing:
+            self.workers.add(room_id)
+            threading.Thread(target=self.work, args=(room_id,), daemon=True).start()
+
+    def room_row(self, room_id):
+        row = self.db.execute("SELECT * FROM rooms WHERE id=?", (room_id,)).fetchone()
+        if row is None:
+            raise Problem("找不到这场讨论。", 404)
+        return row
+
+    def turn_row(self, turn_id):
+        row = self.db.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone()
+        if row is None:
+            raise Problem("找不到这一轮发言。", 404)
+        return row
+
+    def messages(self, turn_id):
+        return [dict(row) for row in self.db.execute(
+            "SELECT id, actor, body, created FROM messages WHERE turn_id=? ORDER BY id", (turn_id,))]
+
+    def turn_view(self, row):
+        actors = json.loads(row["plan"])
+        return {"id": row["id"], "room_id": row["room_id"], "status": row["status"],
+                "error": row["error"], "actors": actors, "step": row["step"],
+                "created": row["created"], "workspace": row["workspace"], "messages": self.messages(row["id"])}
+
+    def list_rooms(self):
+        with self.changed:
+            return [dict(row) for row in self.db.execute("""
+                SELECT r.*, EXISTS(SELECT 1 FROM turns t WHERE t.room_id=r.id
+                    AND t.status IN ('running','queued')) AS busy FROM rooms r
+                ORDER BY updated DESC, created DESC, rowid DESC
+            """)]
+
+    def list_agents(self, include_removed=False):
+        with self.changed:
+            revision = self.data_version()
+            if self.catalog_version != revision:
+                self.catalog_version = revision
+                self.changed.notify_all()
+            return [agent.public() for agent in self.registry.all().values()
+                    if include_removed or agent.command is not None]
+
+    def room(self, room_id):
+        with self.changed:
+            result = dict(self.room_row(room_id))
+            turns = self.db.execute("SELECT * FROM turns WHERE room_id=? ORDER BY id", (room_id,)).fetchall()
+            result["turns"] = [self.turn_view(row) for row in turns]
+            return result
+
+    def snapshot(self, room_id, since, wait):
+        with self.changed:
+            if since and since == self.version():
+                self.changed.wait_for(lambda: self.version() != since or self.closing, timeout=wait)
+                if self.version() == since:
+                    return {"revision": since, "unchanged": True}
+            return {"revision": self.version(), "rooms": self.list_rooms(), "agents": self.list_agents(True),
+                    "room": self.room(room_id) if room_id else None}
+
+    def turn(self, turn_id, wait=0, disconnected=None):
+        deadline = time.monotonic() + wait
+        with self.changed:
+            row = self.turn_row(turn_id)
+            while row["status"] in ("running", "queued") and not self.closing:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if disconnected and disconnected():
+                    raise ConnectionAbortedError("Waiter disconnected")
+                self.changed.wait(min(remaining, 1) if disconnected else remaining)
+                row = self.turn_row(turn_id)
+            return self.turn_view(row)
+
+    def last_partner(self, room_id, speaker):
+        turns = self.db.execute("""
+            SELECT t.plan, (SELECT actor FROM messages WHERE turn_id=t.id ORDER BY id LIMIT 1) AS sender
+            FROM turns t WHERE t.room_id=? AND t.plan!='[]' ORDER BY t.id DESC
+        """, (room_id,))
+        for turn in turns:
+            participants = [turn["sender"], *json.loads(turn["plan"])]
+            if speaker in participants:
+                partner = next((p for p in participants if p not in (speaker, "you")), None)
+                if partner is not None:
+                    return partner
+        return None
+
+    def plan_for(self, payload, actor, room_id, saved):
+        if payload.get("note"):
+            return []
+        first = payload.get("first", "agy") if actor == "you" else actor
+        target = payload.get("target")
+        if target is None:
+            if saved:
+                target = saved[1] if len(saved) == 3 else saved[0]
+            elif room_id:
+                target = self.last_partner(room_id, first)
+            if target is None:
+                target = "agy" if first == "codex" else "codex"
+        return [first, target, first] if actor == "you" else [target]
+
+    def submit(self, payload):
+        actor = payload.get("actor", "you")
+        text = payload.get("message")
+        room_id = payload.get("room_id") or ""
+        token = payload.get("request_id")
+        if not isinstance(actor, str) or not isinstance(text, str) or not text.strip():
+            raise Problem("请输入要讨论的内容。")
+        text = text.strip()
+        if len(text) > 32000:
+            raise Problem("单条发言最多 32,000 个字符。")
+        if not isinstance(token, str) or not token.strip() or len(token) > 100:
+            raise Problem("缺少有效的请求编号。")
+        if not isinstance(room_id, str):
+            raise Problem("讨论编号无效。")
+        workspace = payload.get("workspace") or ""
+        if not isinstance(workspace, str):
+            raise Problem("项目目录应为本机绝对路径。")
+        if workspace:
+            path = Path(workspace).expanduser()
+            if not path.is_absolute():
+                raise Problem("找不到该项目目录，请传入本机上已有的绝对路径。")
+            workspace = str(path.resolve())
+        with self.changed:
+            old = self.db.execute("SELECT * FROM turns WHERE token=?", (token,)).fetchone()
+            saved = json.loads(old["plan"]) if old else None
+            plan = self.plan_for(payload, actor, room_id, saved)
+            if old:
+                first_message = self.messages(old["id"])[0]
+                if (first_message["body"] != text or first_message["actor"] != actor
+                        or (room_id and old["room_id"] != room_id)
+                        or (workspace and old["workspace"] != workspace)
+                        or saved != plan):
+                    raise Problem("此请求编号已用于另一条发言。", 409)
+                return self.turn_view(old)
+            agents = self.registry.all()
+            for key in (plan if actor == "you" else [actor, *plan]):
+                if not isinstance(key, str) or key not in agents or agents[key].command is None:
+                    raise Problem(f"未注册的 agent {key}。可用 list_agents 查看可邀请的身份。")
+            if plan and (plan[0] == actor or (len(plan) == 3 and plan[0] == plan[1])):
+                raise Problem("请选择两位不同的 agent。")
+            if workspace and not Path(workspace).is_dir():
+                raise Problem("找不到该项目目录，请传入本机上已有的绝对路径。")
+            created = now()
+            with self.db:
+                if room_id:
+                    room = self.room_row(room_id)
+                    if workspace and room["workspace"] and workspace != room["workspace"]:
+                        raise Problem("本讨论属于其他工作目录。请沿用原目录或发起新讨论。")
+                    if workspace and not room["workspace"]:
+                        self.db.execute("UPDATE rooms SET workspace=? WHERE id=?", (workspace, room_id))
+                    workspace = workspace or room["workspace"]
+                else:
+                    room_id = uuid.uuid4().hex[:16]
+                    title = " ".join(text.splitlines()).strip()[:56]
+                    self.db.execute("INSERT INTO rooms VALUES(?,?,?,?,?)",
+                                    (room_id, title, workspace, created, created))
+                turn_id = self.db.execute("""
+                    INSERT INTO turns(token,room_id,plan,status,created,workspace) VALUES(?,?,?,?,?,?)
+                """, (token, room_id, json.dumps(plan), "queued" if plan else "done", created, workspace)).lastrowid
+                self.db.execute("INSERT INTO messages(turn_id,actor,body,created) VALUES(?,?,?,?)",
+                                (turn_id, actor, text, created))
+                self.db.execute("UPDATE rooms SET updated=? WHERE id=?", (created, room_id))
+            self.publish()
+            if plan:
+                self.schedule(room_id)
+            return self.turn_view(self.turn_row(turn_id))
+
+    def change_turn(self, turn_id, action):
+        with self.changed:
+            row = self.turn_row(turn_id)
+            if action == "stop":
+                if row["status"] in ("running", "queued"):
+                    with self.db:
+                        self.db.execute("UPDATE turns SET status='stopped', error='' WHERE id=?", (turn_id,))
+                    if turn_id in self.active:
+                        self.active[turn_id].cancel()
+            elif action == "retry":
+                if row["status"] in ("stopped", "failed"):
+                    with self.db:
+                        self.db.execute("UPDATE turns SET status='queued', error='' WHERE id=?", (turn_id,))
+                    self.schedule(row["room_id"])
+            self.publish()
+            return self.turn_view(self.turn_row(turn_id))
+
+    def work(self, room_id):
+        while True:
+            with self.changed:
+                row = self.db.execute("""
+                    SELECT * FROM turns WHERE room_id=? AND status='queued' ORDER BY id LIMIT 1
+                """, (room_id,)).fetchone()
+                if row is None or self.closing:
+                    self.workers.discard(room_id)
+                    return
+                turn_id, step = row["id"], row["step"]
+                plan = json.loads(row["plan"])
+                actor = plan[step]
+                workspace = row["workspace"] or str(self.empty_workspace)
+                # Queued questions from other windows cannot leak into this earlier turn.
+                history = self.db.execute("""
+                    SELECT m.turn_id,m.actor,m.body FROM messages m JOIN turns t ON t.id=m.turn_id
+                    WHERE t.room_id=? AND t.id<=? ORDER BY t.id DESC,m.id DESC LIMIT 150
+                """, (room_id, turn_id)).fetchall()[::-1]
+                stage = "peer" if len(plan) == 1 else ("first", "respond", "close")[step]
+                agents = self.registry.all()
+                invocation = Invocation(agents)
+                self.active[turn_id] = invocation
+                with self.db:
+                    self.db.execute("UPDATE turns SET status='running' WHERE id=?", (turn_id,))
+                self.publish()
+            try:
+                answer = invocation.run(actor, prompt_for(actor, history, stage, agents), workspace)
+                error = ""
+            except (OSError, RuntimeError, ValueError) as exc:
+                answer, error = "", str(exc)
+            with self.changed:
+                self.active.pop(turn_id, None)
+                if self.turn_row(turn_id)["status"] != "running":
+                    continue
+                with self.db:
+                    if error:
+                        self.db.execute("UPDATE turns SET status='failed',error=? WHERE id=?", (error, turn_id))
+                    else:
+                        self.db.execute("INSERT INTO messages(turn_id,actor,body,created) VALUES(?,?,?,?)",
+                                        (turn_id, actor, answer, now()))
+                        status = "done" if step + 1 == len(plan) else "queued"
+                        self.db.execute("UPDATE turns SET step=?,status=? WHERE id=?", (step + 1, status, turn_id))
+                    self.db.execute("UPDATE rooms SET updated=? WHERE id=?", (now(), room_id))
+                self.publish()
+
+    def shutdown(self):
+        with self.changed:
+            self.closing = True
+            with self.db:
+                self.db.execute("UPDATE turns SET status='failed',error=? WHERE status='running'",
+                                ("本地服务已停止，可以从这一位继续。",))
+            for invocation in self.active.values():
+                invocation.cancel()
+            self.publish()
