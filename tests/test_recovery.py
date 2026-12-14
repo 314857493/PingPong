@@ -136,7 +136,7 @@ class Recovery(unittest.TestCase):
 
     def test_old_steps_and_retry_keep_original_directory(self):
         hub = self.hub()
-        old = hub.submit({"message": "最初的三方讨论", "request_id": "old"})
+        old = hub.submit({"message": "最初的三方讨论，请最后总结", "request_id": "old"})
         entered, resume = threading.Event(), threading.Event()
         directories = []
 

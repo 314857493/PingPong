@@ -5,9 +5,11 @@ import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from agents import Invocation, prompt_for
+from discussion import Schedule, TURN_SECONDS
 from local import DATA, private_dir
 from registry import Registry
 
@@ -20,6 +22,11 @@ class Problem(Exception):
 
 def now():
     return time.time_ns() // 1_000_000
+
+
+def participants(row):
+    # Older rows stored the entire outward and return sequence in plan.
+    return list(dict.fromkeys(json.loads(row["plan"])))
 
 
 class Rooms:
@@ -41,7 +48,7 @@ class Rooms:
                 id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL, room_id TEXT NOT NULL REFERENCES rooms(id),
                 plan TEXT NOT NULL, step INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL,
-                workspace TEXT NOT NULL DEFAULT ''
+                workspace TEXT NOT NULL DEFAULT '', schedule TEXT
             );
             CREATE INDEX IF NOT EXISTS room_queue ON turns(room_id, status, id);
             CREATE TABLE IF NOT EXISTS messages(
@@ -53,7 +60,10 @@ class Rooms:
         with self.db:
             # Keep the schema change and its historical backfill in the same transaction.
             self.db.execute("BEGIN IMMEDIATE")
-            if "workspace" not in {col["name"] for col in self.db.execute("PRAGMA table_info(turns)")}:
+            columns = {col["name"] for col in self.db.execute("PRAGMA table_info(turns)")}
+            if "schedule" not in columns:
+                self.db.execute("ALTER TABLE turns ADD COLUMN schedule TEXT")
+            if "workspace" not in columns:
                 self.db.execute("ALTER TABLE turns ADD COLUMN workspace TEXT NOT NULL DEFAULT ''")
                 self.db.execute("UPDATE turns SET workspace=(SELECT workspace FROM rooms WHERE id=turns.room_id)")
             self.db.execute("UPDATE turns SET status='failed', error=? WHERE status='running'",
@@ -103,9 +113,14 @@ class Rooms:
             "SELECT id, actor, body, created FROM messages WHERE turn_id=? ORDER BY id", (turn_id,))]
 
     def turn_view(self, row):
-        actors = json.loads(row["plan"])
+        schedule = Schedule.load(row)
+        step = row["step"] or 0
+        speakers = list(self.active.get(row["id"], {})) if row["status"] == "running" else []
         return {"id": row["id"], "room_id": row["room_id"], "status": row["status"],
-                "error": row["error"], "actors": actors, "step": row["step"],
+                "error": row["error"], "actors": schedule.actors, "step": step,
+                "participants": participants(row),
+                "speakers": speakers or schedule.batch(step),
+                "summary": schedule.closing and row["status"] == "done",
                 "created": row["created"], "workspace": row["workspace"], "messages": self.messages(row["id"])}
 
     def list_rooms(self):
@@ -162,14 +177,14 @@ class Rooms:
         """, (room_id,))
         recent_group = (None, [])
         for turn in turns:
-            plan = json.loads(turn["plan"])
+            plan = participants(turn)
             if speaker == "you" or speaker == turn["sender"] or speaker in plan:
                 return turn["sender"], plan
-            if not recent_group[1] and len(set(plan)) >= 3:
+            if not recent_group[1] and len(plan) >= 3:
                 recent_group = (turn["sender"], plan)
         return recent_group
 
-    def plan_for(self, payload, actor, room_id, saved):
+    def participants_for(self, payload, actor, room_id, saved):
         if payload.get("note"):
             return []
         members = payload.get("participants")
@@ -180,22 +195,22 @@ class Rooms:
                 raise Problem("请至少选择一位已注册的 Agent。")
             if len(set(members)) != len(members):
                 raise Problem("参与者名单中的每个 Agent 只需出现一次。")
-            # Everyone hears the opening exchange. Earlier speakers then get to
-            # respond to later voices, and the opener writes the conclusion.
-            return members + list(reversed(members[:-1]))
+            return members
         first = payload.get("first", "agy") if actor == "you" else actor
         target = payload.get("target")
         if target is None:
             if saved and "first" not in payload:
                 return saved
             sender, prior = (actor, saved) if saved else self.last_discussion(room_id, payload.get("first", actor))
-            continuing_group = len(set(prior)) >= 3 or (len(prior) > 1 and sender != "you")
+            continuing_group = len(prior) >= 3 or (len(prior) > 1 and sender != "you")
             if prior and "first" not in payload and (continuing_group or actor == sender == "you"):
                 return prior
             target = next((p for p in [sender, *prior] if p and p not in (first, "you")), None)
             if target is None:
                 target = "agy" if first == "codex" else "codex"
-        return [first, target, first] if actor == "you" else [target]
+        if actor == "you" and ("first" in payload or "target" not in payload):
+            return [first, target]
+        return [target]
 
     def submit(self, payload):
         actor = payload.get("actor", "you")
@@ -221,8 +236,8 @@ class Rooms:
             workspace = str(path.resolve())
         with self.changed:
             old = self.db.execute("SELECT * FROM turns WHERE token=?", (token,)).fetchone()
-            saved = json.loads(old["plan"]) if old else None
-            plan = self.plan_for(payload, actor, room_id, saved)
+            saved = participants(old) if old else None
+            plan = self.participants_for(payload, actor, room_id, saved)
             if old:
                 first_message = self.messages(old["id"])[0]
                 if (first_message["body"] != text or first_message["actor"] != actor
@@ -239,7 +254,14 @@ class Rooms:
                 raise Problem("请选择不同的发言者。")
             if workspace and not Path(workspace).is_dir():
                 raise Problem("找不到该项目目录，请传入本机上已有的绝对路径。")
+            schedule = Schedule.start(plan, text, agents, actor)
+            for key in schedule.actors:
+                if key not in plan:
+                    if key not in agents or agents[key].command is None:
+                        raise Problem(f"没有可用的 Agent「{key}」，请检查点名。")
+                    raise Problem(f"请先勾选 {agents[key].name} 再点名。")
             created = now()
+            interrupted = []
             with self.db:
                 if room_id:
                     room = self.room_row(room_id)
@@ -248,21 +270,33 @@ class Rooms:
                     if workspace and not room["workspace"]:
                         self.db.execute("UPDATE rooms SET workspace=? WHERE id=?", (workspace, room_id))
                     workspace = workspace or room["workspace"]
+                    if actor == "you" and not payload.get("note"):
+                        interrupted = [r["id"] for r in self.db.execute(
+                            "SELECT id FROM turns WHERE room_id=? AND status IN ('running','queued')", (room_id,))]
+                        self.db.executemany("UPDATE turns SET status='stopped' WHERE id=?",
+                                            [(tid,) for tid in interrupted])
                 else:
                     room_id = uuid.uuid4().hex[:16]
                     title = " ".join(text.splitlines()).strip()[:56]
                     self.db.execute("INSERT INTO rooms VALUES(?,?,?,?,?)",
                                     (room_id, title, workspace, created, created))
                 turn_id = self.db.execute("""
-                    INSERT INTO turns(token,room_id,plan,status,created,workspace) VALUES(?,?,?,?,?,?)
-                """, (token, room_id, json.dumps(plan), "queued" if plan else "done", created, workspace)).lastrowid
+                    INSERT INTO turns(token,room_id,plan,status,created,workspace,schedule) VALUES(?,?,?,?,?,?,?)
+                """, (token, room_id, json.dumps(plan), "queued" if schedule.actors else "done",
+                      created, workspace, schedule.dump())).lastrowid
                 self.db.execute("INSERT INTO messages(turn_id,actor,body,created) VALUES(?,?,?,?)",
                                 (turn_id, actor, text, created))
                 self.db.execute("UPDATE rooms SET updated=? WHERE id=?", (created, room_id))
+            for tid in interrupted:
+                self.cancel_active(tid)
             self.publish()
-            if plan:
+            if schedule.actors:
                 self.schedule(room_id)
             return self.turn_view(self.turn_row(turn_id))
+
+    def cancel_active(self, turn_id):
+        for invocation in self.active.get(turn_id, {}).values():
+            invocation.cancel()
 
     def change_turn(self, turn_id, action):
         with self.changed:
@@ -271,8 +305,7 @@ class Rooms:
                 if row["status"] in ("running", "queued"):
                     with self.db:
                         self.db.execute("UPDATE turns SET status='stopped', error='' WHERE id=?", (turn_id,))
-                    if turn_id in self.active:
-                        self.active[turn_id].cancel()
+                    self.cancel_active(turn_id)
             elif action == "retry":
                 if row["status"] in ("stopped", "failed"):
                     with self.db:
@@ -281,7 +314,40 @@ class Rooms:
             self.publish()
             return self.turn_view(self.turn_row(turn_id))
 
+    def history_for(self, room_id, turn_id, independent):
+        # Independent speakers see identical context even across batches or retries.
+        # In both modes, later questions must never leak into this turn.
+        opening = self.db.execute("SELECT id,turn_id,actor,body FROM messages WHERE turn_id=? ORDER BY id LIMIT 1",
+                                  (turn_id,)).fetchone()
+        latest = turn_id - 1 if independent else turn_id
+        history = self.db.execute("""
+            SELECT m.id,m.turn_id,m.actor,m.body FROM messages m JOIN turns t ON t.id=m.turn_id
+            WHERE t.room_id=? AND t.id<=? ORDER BY t.id DESC,m.id DESC LIMIT 150
+        """, (room_id, latest)).fetchall()[::-1]
+        if independent:
+            history.append(opening)
+        elif history[0]["turn_id"] == turn_id and history[0]["id"] != opening["id"]:
+            history.insert(0, opening)
+        return history
+
+    @staticmethod
+    def run_batch(jobs, workspace):
+        def invoke(actor):
+            invocation, prompt = jobs[actor]
+            try:
+                return actor, invocation.run(actor, prompt, workspace), ""
+            except (OSError, RuntimeError, ValueError) as exc:
+                return actor, "", str(exc)
+
+        if len(jobs) == 1:
+            yield invoke(next(iter(jobs)))
+            return
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            for result in as_completed([pool.submit(invoke, actor) for actor in jobs]):
+                yield result.result()
+
     def work(self, room_id):
+        current, deadline = None, 0
         while True:
             with self.changed:
                 row = self.db.execute("""
@@ -290,53 +356,60 @@ class Rooms:
                 if row is None or self.closing:
                     self.workers.discard(room_id)
                     return
-                turn_id, step = row["id"], row["step"]
-                plan = json.loads(row["plan"])
-                actor = plan[step]
+                turn_id, step = row["id"], row["step"] or 0
+                if current != turn_id:
+                    current, deadline = turn_id, time.monotonic() + TURN_SECONDS
+                schedule = Schedule.load(row)
+                stage = schedule.stage(step)
                 workspace = row["workspace"] or str(self.empty_workspace)
-                # Queued questions from other windows cannot leak into this earlier turn.
-                history = self.db.execute("""
-                    SELECT m.id,m.turn_id,m.actor,m.body FROM messages m JOIN turns t ON t.id=m.turn_id
-                    WHERE t.room_id=? AND t.id<=? ORDER BY t.id DESC,m.id DESC LIMIT 150
-                """, (room_id, turn_id)).fetchall()[::-1]
-                if len(history) == 150 and history[0]["turn_id"] == turn_id:
-                    opening = self.db.execute("SELECT id,turn_id,actor,body FROM messages WHERE turn_id=? ORDER BY id LIMIT 1",
-                                              (turn_id,)).fetchone()
-                    if opening["id"] != history[0]["id"]:
-                        history.insert(0, opening)
-                if len(plan) == 1:
-                    stage = "peer"
-                elif step == 0:
-                    stage = "first"
-                elif step == len(plan) - 1:
-                    stage = "close"
-                else:
-                    stage = "respond"
+                history = self.history_for(room_id, turn_id, stage == "poll")
                 agents = self.registry.all()
-                invocation = Invocation(agents)
-                self.active[turn_id] = invocation
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    with self.db:
+                        self.db.execute("UPDATE turns SET status='failed',error=? WHERE id=?",
+                                        ("本轮已达五分钟时限，可以从这里继续。", turn_id))
+                    self.publish()
+                    current = None
+                    continue
+                jobs = {actor: (Invocation(agents, remaining),
+                                prompt_for(actor, history, stage, agents, schedule.actors, schedule.reply_to))
+                        for actor in schedule.batch(step)}
+                self.active[turn_id] = {actor: job[0] for actor, job in jobs.items()}
                 with self.db:
                     self.db.execute("UPDATE turns SET status='running' WHERE id=?", (turn_id,))
                 self.publish()
-            try:
-                answer = invocation.run(actor, prompt_for(actor, history, stage, agents, plan), workspace)
-                error = ""
-            except (OSError, RuntimeError, ValueError) as exc:
-                answer, error = "", str(exc)
-            with self.changed:
-                self.active.pop(turn_id, None)
-                if self.turn_row(turn_id)["status"] != "running":
-                    continue
-                with self.db:
-                    if error:
-                        self.db.execute("UPDATE turns SET status='failed',error=? WHERE id=?", (error, turn_id))
-                    else:
-                        self.db.execute("INSERT INTO messages(turn_id,actor,body,created) VALUES(?,?,?,?)",
-                                        (turn_id, actor, answer, now()))
-                        status = "done" if step + 1 == len(plan) else "queued"
-                        self.db.execute("UPDATE turns SET step=?,status=? WHERE id=?", (step + 1, status, turn_id))
-                    self.db.execute("UPDATE rooms SET updated=? WHERE id=?", (now(), room_id))
-                self.publish()
+
+            errors = []
+            for actor, answer, error in self.run_batch(jobs, workspace):
+                with self.changed:
+                    pending = self.active[turn_id]
+                    pending.pop(actor)
+                    if not pending:
+                        del self.active[turn_id]
+                    if self.turn_row(turn_id)["status"] != "running":
+                        current = None
+                        continue  # Stopped while a process was finishing.
+                    with self.db:
+                        if error:
+                            errors.append(error)
+                        else:
+                            body = schedule.accept(step, actor, answer)
+                            if body:
+                                self.db.execute("INSERT INTO messages(turn_id,actor,body,created) VALUES(?,?,?,?)",
+                                                (turn_id, actor, body, now()))
+                            step += 1
+                        status = "running"
+                        if not pending:
+                            if errors:
+                                status = "failed"
+                                current = None
+                            else:
+                                status = "done" if step == len(schedule.actors) else "queued"
+                        self.db.execute("UPDATE turns SET step=?,status=?,schedule=?,error=? WHERE id=?",
+                                        (step, status, schedule.dump(), " ".join(errors), turn_id))
+                        self.db.execute("UPDATE rooms SET updated=? WHERE id=?", (now(), room_id))
+                    self.publish()
 
     def shutdown(self):
         with self.changed:
@@ -344,6 +417,6 @@ class Rooms:
             with self.db:
                 self.db.execute("UPDATE turns SET status='failed',error=? WHERE status='running'",
                                 ("本地服务已停止，可以从这一位继续。",))
-            for invocation in self.active.values():
-                invocation.cancel()
+            for turn_id in self.active:
+                self.cancel_active(turn_id)
             self.publish()

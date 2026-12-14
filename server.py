@@ -18,7 +18,9 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
           "/style.css": ("style.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml"),
           "/icons/antigravity.svg": ("icons/antigravity.svg", "image/svg+xml"),
           "/icons/codex.png": ("icons/codex.png", "image/png"),
-          "/icons/claude-code.png": ("icons/claude-code.png", "image/png")}
+          "/icons/claude-code.png": ("icons/claude-code.png", "image/png"),
+          "/icons/cursor.png": ("icons/cursor.png", "image/png"),
+          "/icons/dsh.png": ("icons/dsh.png", "image/png")}
 
 
 class Handler(BaseHTTPRequestHandler):

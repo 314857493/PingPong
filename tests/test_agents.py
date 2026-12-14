@@ -74,7 +74,7 @@ class RegisteredAgents(unittest.TestCase):
         self.assertEqual(ask("codex", "d")["actors"], ["reviewer"])
         self.assertEqual(ask("codex", "e", target="scribe")["actors"], ["scribe"])
         self.assertEqual(ask("codex", "d")["actors"], ["reviewer"])
-        self.assertEqual(ask("you", "f", first="reviewer", target="scribe")["actors"], ["reviewer", "scribe", "reviewer"])
+        self.assertEqual(ask("you", "f", first="reviewer", target="scribe")["actors"], ["reviewer", "scribe"])
         self.assertEqual(ask("scribe", "g")["actors"], ["reviewer"])
         for invalid in ({"target": "codex"}, {"target": "missing"}, {"target": "you"}):
             with self.assertRaises(rooms.Problem):
@@ -106,16 +106,16 @@ class RegisteredAgents(unittest.TestCase):
         for key in ("reviewer", "scribe"):
             self.manage("add", key, "--", "/bin/cat")
         members = ["codex", "reviewer", "agy", "scribe"]
-        payload = {"actor": "codex", "participants": members, "request_id": "group", "message": "比较方案"}
+        payload = {"actor": "codex", "participants": members, "request_id": "group", "message": "比较方案，最后总结"}
         turn = self.hub.submit(payload)
-        plan = ["codex", "reviewer", "agy", "scribe", "agy", "reviewer", "codex"]
-        self.assertEqual(turn["actors"], plan)
+        plan = members + ["codex"]
+        self.assertEqual(turn["actors"], members)
         heard = []
         interrupted = []
 
         def reply(invocation, actor, prompt, cwd):
             log = json.loads(prompt.split("以下为讨论记录，按先后排列。\n")[1])
-            self.assertEqual([m["内容"] for m in log], ["比较方案", *heard])
+            self.assertEqual([m["内容"] for m in log], [payload["message"], *heard])
             if actor == "scribe" and not interrupted:
                 interrupted.append(actor)
                 raise RuntimeError("中途退出")
@@ -131,10 +131,12 @@ class RegisteredAgents(unittest.TestCase):
             self.hub.work(room)
         done = self.hub.turn(turn["id"])
         self.assertEqual((done["status"], [m["actor"] for m in done["messages"][1:]]), ("done", plan))
+        self.assertTrue(done["summary"])
+        self.assertEqual(self.hub.submit(payload)["id"], done["id"])
         follow = {"actor": "reviewer", "room_id": room, "message": "继续", "request_id": "follow"}
-        self.assertEqual(self.hub.submit(follow)["actors"], plan)
+        self.assertEqual(self.hub.submit(follow)["actors"], members)
         self.assertEqual(self.hub.submit({**follow, "target": "agy", "request_id": "one"})["actors"], ["agy"])
-        self.assertEqual(self.hub.submit(follow)["actors"], plan)
+        self.assertEqual(self.hub.submit(follow)["actors"], members)
         with self.assertRaises(rooms.Problem) as conflict:
             self.hub.submit({**payload, "participants": list(reversed(members))})
         self.assertEqual(conflict.exception.status, 409)
@@ -150,7 +152,7 @@ class RegisteredAgents(unittest.TestCase):
         with self.assertRaises(rooms.Problem):
             submit(["agy", "codex"], target="agy")
         self.assertEqual(submit(["agy"])["actors"], ["agy"])
-        self.assertEqual(submit(["codex", "agy"])["actors"], ["codex", "agy", "codex"])
+        self.assertEqual(submit(["codex", "agy"])["actors"], ["codex", "agy"])
 
     def test_group_context_preserves_the_question_and_each_recent_voice(self):
         question = "请大家评审。" + "题" * 31000

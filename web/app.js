@@ -6,7 +6,8 @@ let choices = [], names = new Map([["you", "你"]]);
 let selected = [], catalogKey = "";
 const selections = new Map();
 const logos = new Map([["agy", "/icons/antigravity.svg"], ["codex", "/icons/codex.png"],
-                       ["claude code", "/icons/claude-code.png"]]);
+                       ["claude code", "/icons/claude-code.png"], ["cursor", "/icons/cursor.png"],
+                       ["dsh", "/icons/dsh.png"]]);
 const stream = $("#stream");
 const input = $("#message");
 const firstSpeaker = $("#first");
@@ -150,10 +151,10 @@ function syncAgents(agents, room) {
   }
   let ids = selections.get(roomId);
   if (!ids) {
-    const turn = room?.turns.slice().reverse().find(t => t.actors.length);
-    ids = turn ? [...new Set(turn.actors)] : choices.map(a => a.id);
+    const turn = room?.turns.slice().reverse().find(t => t.participants.length);
+    ids = turn ? [...turn.participants] : choices.map(a => a.id);
     const sender = turn?.messages[0]?.actor;
-    if (turn?.actors.length === 1 && sender !== "you" && !ids.includes(sender)) ids.unshift(sender);
+    if (turn?.participants.length === 1 && sender !== "you" && !ids.includes(sender)) ids.unshift(sender);
   }
   if (changed || JSON.stringify(ids) !== JSON.stringify(selected)) selectMembers(ids);
 }
@@ -293,13 +294,12 @@ function messageNode(message, conclusion) {
 
 function turnStatus(turn) {
   const active = ["queued", "running"].includes(turn.status);
-  const actor = agentName(turn.actors[turn.step]);
+  const actor = turn.speakers.map(agentName).join("、");
   const label = {queued: "等待 " + actor + " 发言", running: actor + " 正在思考…",
                  stopped: "本轮已停止", failed: turn.error};
   const row = element("div", "turn-status " + turn.status);
   if (active) row.append(element("i", "activity-dot"));
-  const progress = active && turn.actors.length > 1 ? " · " + (turn.step + 1) + "/" + turn.actors.length : "";
-  row.append(element("span", "", label[turn.status] + progress));
+  row.append(element("span", "", label[turn.status]));
   const action = active ? "stop" : "retry";
   const button = element("button", "turn-action");
   button.type = "button";
@@ -334,12 +334,12 @@ function drawRoom(room) {
         previousDay = date.toDateString();
         content.append(element("div", "date-line", dayLabel.format(date)));
       }
-      const conclusion = turn.actors.length > 1 && turn.status === "done" && m === turn.messages[turn.messages.length - 1];
+      const conclusion = turn.summary && m === turn.messages[turn.messages.length - 1];
       content.append(messageNode(m, conclusion));
     }
     if (turn.status !== "done") {
       content.append(turnStatus(turn));
-      activeLabels.push(turn.status === "running" ? agentName(turn.actors[turn.step]) + " 正在发言" : "");
+      if (turn.status === "running") activeLabels.push(turn.speakers.map(agentName).join("、") + " 正在发言");
     }
   }
   $("#transcript").replaceChildren(content);

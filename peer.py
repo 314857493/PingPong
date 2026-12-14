@@ -31,7 +31,7 @@ TURN = {"type": "integer", "minimum": 1, "description": "ask_peer 已返回的 t
 REQUEST_ID = text_arg("提交回执丢失时复用原 request_id 和原参数。新发言可省略。")
 TARGET = text_arg("被邀请的 agent ID，可用 list_agents 查询。点名时传入，追问同一位可省略。")
 PARTICIPANTS = {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": True,
-                "description": "群聊中所有实际发言者的 ID，第一位开题并总结。你也参加时包含自己的 ID。与 target 二选一。"}
+                "description": "群聊参与者的 ID。你也参加时包含自己的 ID。按需追问，需要首位总结时在问题里说明。与 target 二选一。"}
 TRANSPORT_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)
 DISCUSS = ("单独邀请一位时，用户若希望一起讨论，收到意见后请给出你自己的判断。若有影响结论的分歧或改动需要复核，"
            "用同一 room_id 调用 ask_peer 继续讨论，通常聚焦一两轮。收敛后用 post_message 写回结论，再回复用户。")
@@ -43,7 +43,7 @@ def tool_list(actor):
     tools = [
         {"name": "ask_peer", "description":
          f"以 {actor} 身份邀请本机 agent 讨论、评审或给第二意见，将真实答复带回当前会话。"
-         "点名一位用 target。多人一起聊时一次传入 participants，服务自动让各位交换意见、回应并总结。"
+         "点名一位用 target。群聊传 participants，按需追问。可在问题里要求独立给意见或最后总结。"
          "沿用原群聊可只传 room_id 和新问题。"
          "新话题省略 room_id，后续讨论复用它。项目问题请传 workspace。"
          "若仍在进行，请主动调用 wait_for_reply，直到收到答复。" + DISCUSS,
@@ -79,17 +79,27 @@ def result_view(turn):
     room_id = turn["room_id"]
     data = {"room_id": room_id, "turn_id": turn["id"], "status": turn["status"],
             "url": f"{URL}/#room/{room_id}"}
-    if len(turn["actors"]) > 1:
-        data["participants"] = list(dict.fromkeys(turn["actors"]))
+    members = turn.get("participants", turn["actors"])
+    if len(members) > 1:
+        data["participants"] = list(dict.fromkeys(members))
     if turn["status"] == "done":
+        replies = turn["messages"][1:]
+        if members and not replies:
+            data["replies"] = []
+            return data
         last = turn["messages"][-1]
         data.update({"from": last["actor"], "reply": last["body"]})
-        if len(turn["actors"]) == 1:
+        if len(members) > 1:
+            data["summary"] = turn.get("summary", False)
+            if not data["summary"]:
+                data["replies"] = [{"from": m["actor"], "reply": m["body"]} for m in replies]
+        elif len(turn["actors"]) == 1:
             data["next"] = DISCUSS
     elif turn["status"] in ("running", "queued"):
         step = turn["step"]
-        data.update({"status": "pending", "phase": turn["status"], "speaker": turn["actors"][step],
-                     "step": step + 1, "steps": len(turn["actors"]),
+        speakers = turn.get("speakers") or [turn["actors"][step]]
+        data.update({"status": "pending", "phase": turn["status"], "speaker": speakers[0],
+                     "speakers": speakers, "step": step + 1, "steps": len(turn["actors"]),
                      "next": "请用此 turn_id 调用 wait_for_reply 等待答复。"})
         if "created" in turn:
             data["seconds_since_submission"] = max(0, int(time.time() - turn["created"] / 1000))
@@ -304,7 +314,7 @@ def main():
     parser.add_argument("--request-id")
     invite = parser.add_mutually_exclusive_group()
     invite.add_argument("--to", dest="target", help="指定要邀请的 agent ID")
-    invite.add_argument("--participants", help="群聊全部发言者的 ID，用逗号分隔，首位开题并总结")
+    invite.add_argument("--participants", help="群聊参与者的 ID，用逗号分隔。可在问题中指定独立发言或总结")
     options = parser.parse_intermixed_args()
     if options.actor == "start":
         ensure_server()

@@ -8,11 +8,12 @@ import subprocess
 import threading
 from pathlib import Path
 
+from discussion import TURN_SECONDS
 from local import APP_NAME, executable
 from registry import BUILTINS
 
 
-def prompt_for(actor, transcript, stage, agents=BUILTINS, speakers=()):
+def prompt_for(actor, transcript, stage, agents=BUILTINS, speakers=(), reply_to=""):
     names = {key: agent.name for key, agent in agents.items()}
     names["you"] = "用户"
     # Keep the invitation and a share of the context for each speaker's latest reply.
@@ -38,15 +39,28 @@ def prompt_for(actor, transcript, stage, agents=BUILTINS, speakers=()):
         selected[i] = {"发言人": names.get(item["actor"], item["actor"]), "内容": text}
         remaining -= len(text) + 40
     guidance = {
-        "first": "请围绕议题提出具体判断，留下值得其他参与者讨论的问题。",
-        "respond": "请结合上文，点名回应其他参与者的具体论点。补充证据或指出分歧，避免重复已经说过的内容。",
-        "close": "请结合各位的实际发言给出结论，说明达成的共识，并列出仍有实质分歧的问题。",
-        "peer": "同伴邀请你参与讨论，请直接回答同伴最新的问题。",
+        "chat": "自然简短地回应这句闲聊，不要引入议题或总结。",
+        "first": "直接回应用户当前的意图。闲聊就轻松接一句，别自行出题或安排分工。",
+        "respond": "有新信息才补充。可以自然接话，不必逐一点名、复述或刻意反驳。",
+        "followup": f"请直接回应{names.get(reply_to, reply_to)}刚提出的具体疑问。能解决就到此为止。",
+        "poll": "用户在独立征求意见。直接给自己的判断，不必猜测其他人的看法。",
+        "close": "按用户要求结合实际发言给出结论。保留仍未解决的分歧，不虚构共识。",
+        "peer": "直接回应最新一条消息，闲聊就自然简短地接话。",
     }[stage]
-    roster = "、".join(names.get(key, key) for key in dict.fromkeys(speakers))
-    participants = f"本轮发言者为{roster}。" if len(set(speakers)) > 1 else ""
+    if stage == "close" and reply_to:
+        guidance = f"请先回应{names.get(reply_to, reply_to)}刚提出的疑问，再一起总结。" + guidance
+    if stage in ("first", "respond", "followup"):
+        roster = "、".join(f"{names.get(key, key)}({key})" for key in dict.fromkeys(speakers))
+        guidance += (
+            f"参与者及 ID 为{roster}。默认只写正文，以下可选调度标记放在最后单独一行。"
+            "纯闲聊、用户想收尾、需要等用户补充或问题已解决且无需其他人回答时，简短回复后加 [[PP:END]]。"
+            "用户明确想听多方意见时不要提前结束。"
+            "只有存在影响结论的具体分歧、需要某人澄清时，在正文说清问题，末行加 [[PP:ASK 对方ID]]。"
+        )
+    if stage in ("respond", "followup", "poll"):
+        guidance += "没有新内容时可以只输出 [[PP:PASS]]，不必凑字数。"
     return (
-        f"你是 {names.get(actor, actor)}，正在本机的 {APP_NAME} 讨论室发言。{participants}{guidance}\n"
+        f"你是 {names.get(actor, actor)}，正在本机的 {APP_NAME} 讨论室发言。{guidance}\n"
         "结合共享记录作答，沿用提问语言与篇幅要求。项目相关时可以只读检查当前工作目录。"
         "本轮任务是讨论，请勿修改文件、执行有副作用的操作或再次调用邀请工具。"
         "你的最终答复会自动送达，不需要写署名或复述题目。\n"
@@ -69,8 +83,9 @@ def diagnostic(raw):
 
 
 class Invocation:
-    def __init__(self, agents):
+    def __init__(self, agents, timeout=TURN_SECONDS):
         self.agents = agents
+        self.timeout = timeout
         self.lock = threading.Lock()
         self.cancelled = False
         self.process = None
@@ -114,11 +129,11 @@ class Invocation:
                 stderr=subprocess.PIPE, encoding="utf-8", errors="replace", start_new_session=True,
             )
         try:
-            stdout, stderr = self.process.communicate(stdin, timeout=300)
+            stdout, stderr = self.process.communicate(stdin, timeout=self.timeout)
         except subprocess.TimeoutExpired:
             self.cancel()
             self.process.communicate()
-            raise RuntimeError(f"{agent.name} 在五分钟内未完成答复，可以重试。")
+            raise RuntimeError(f"本轮已达五分钟时限，可从 {agent.name} 继续。")
         if actor not in BUILTINS:
             if self.process.returncode or not stdout.strip():
                 raise RuntimeError(f"{agent.name} 未能答复。{diagnostic(stderr)}")
