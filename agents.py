@@ -1,19 +1,25 @@
 """Issue one read-only discussion turn through the participant's real local CLI."""
 
+import codecs
 import json
 import os
 import re
+import selectors
 import signal
 import subprocess
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 
-from discussion import TURN_SECONDS
-from local import APP_NAME, executable
-from registry import BUILTINS
+from local import APP_NAME
 
 
-def prompt_for(actor, transcript, stage, agents=BUILTINS, speakers=(), reply_to=""):
+REPLY_TIMEOUT_SECONDS = 5 * 60
+model_queries = ThreadPoolExecutor(max_workers=2, thread_name_prefix="model-status")
+
+
+def prompt_for(actor, transcript, stage, agents, speakers=(), reply_to="", handoff=False):
     names = {key: agent.name for key, agent in agents.items()}
     names["you"] = "用户"
     # Keep the invitation and a share of the context for each speaker's latest reply.
@@ -39,6 +45,7 @@ def prompt_for(actor, transcript, stage, agents=BUILTINS, speakers=(), reply_to=
         selected[i] = {"发言人": names.get(item["actor"], item["actor"]), "内容": text}
         remaining -= len(text) + 40
     guidance = {
+        "handoff": "按交接清单完成分配给你的步骤。其他步骤由后续参与者负责。",
         "chat": "自然简短地回应这句闲聊，不要引入议题或总结。",
         "first": "直接回应用户当前的意图。闲聊就轻松接一句，别自行出题或安排分工。",
         "respond": "有新信息才补充。可以自然接话，不必逐一点名、复述或刻意反驳。",
@@ -49,7 +56,7 @@ def prompt_for(actor, transcript, stage, agents=BUILTINS, speakers=(), reply_to=
     }[stage]
     if stage == "close" and reply_to:
         guidance = f"请先回应{names.get(reply_to, reply_to)}刚提出的疑问，再一起总结。" + guidance
-    if stage in ("first", "respond", "followup"):
+    if not handoff and stage in ("first", "respond", "followup"):
         roster = "、".join(f"{names.get(key, key)}({key})" for key in dict.fromkeys(speakers))
         guidance += (
             f"参与者及 ID 为{roster}。默认只写正文，以下可选调度标记放在最后单独一行。"
@@ -57,12 +64,14 @@ def prompt_for(actor, transcript, stage, agents=BUILTINS, speakers=(), reply_to=
             "用户明确想听多方意见时不要提前结束。"
             "只有存在影响结论的具体分歧、需要某人澄清时，在正文说清问题，末行加 [[PP:ASK 对方ID]]。"
         )
-    if stage in ("respond", "followup", "poll"):
+    if not handoff and stage in ("respond", "followup", "poll"):
         guidance += "没有新内容时可以只输出 [[PP:PASS]]，不必凑字数。"
+    constraint = ("只按文件交接约定提交成果，禁止修改输入和原项目，不要再次邀请其他人。" if handoff else
+                  "本轮任务是讨论，请勿修改文件、执行有副作用的操作或再次调用邀请工具。")
     return (
         f"你是 {names.get(actor, actor)}，正在本机的 {APP_NAME} 讨论室发言。{guidance}\n"
         "结合共享记录作答，沿用提问语言与篇幅要求。项目相关时可以只读检查当前工作目录。"
-        "本轮任务是讨论，请勿修改文件、执行有副作用的操作或再次调用邀请工具。"
+        f"{constraint}"
         "你的最终答复会自动送达，不需要写署名或复述题目。\n"
         "以下为讨论记录，按先后排列。\n"
         + json.dumps([selected[i] for i in sorted(selected)], ensure_ascii=False)
@@ -82,19 +91,72 @@ def diagnostic(raw):
     return "客户端未返回有效答复。"
 
 
+def exchange(process, reply, timeout):
+    """Drain both pipes while writing stdin, including prompts larger than a pipe."""
+    deadline = time.monotonic() + timeout
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    diagnostics = bytearray()
+    with selectors.DefaultSelector() as pipes:
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            os.set_blocking(pipe.fileno(), False)
+        pipes.register(process.stdout, selectors.EVENT_READ)
+        pipes.register(process.stderr, selectors.EVENT_READ)
+        while pipes.get_map():
+            if not process.stdin.closed and process.stdin not in pipes.get_map():
+                if reply.outgoing:
+                    pipes.register(process.stdin, selectors.EVENT_WRITE)
+                elif not reply.interactive:
+                    process.stdin.close()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            for key, _ in pipes.select(remaining):
+                pipe = key.fileobj
+                try:
+                    if pipe is process.stdin:
+                        written = os.write(key.fd, reply.outgoing)
+                        del reply.outgoing[:written]
+                        if not reply.outgoing:
+                            pipes.unregister(pipe)
+                        continue
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    continue
+                except BrokenPipeError:
+                    pipes.unregister(pipe)
+                    pipe.close()
+                    continue
+                if not chunk:
+                    pipes.unregister(pipe)
+                if pipe is process.stderr:
+                    diagnostics.extend(chunk)
+                    del diagnostics[:-65536]
+                else:
+                    reply.feed(decoder.decode(chunk, final=not chunk), eof=not chunk)
+                    if not chunk:
+                        reply.interactive = False
+    process.wait(timeout=max(0, deadline - time.monotonic()))
+    return reply.result(diagnostics.decode("utf-8", "replace"))
+
+
 class Invocation:
-    def __init__(self, agents, timeout=TURN_SECONDS):
+    def __init__(self, agents, timeout=REPLY_TIMEOUT_SECONDS):
         self.agents = agents
         self.timeout = timeout
         self.lock = threading.Lock()
         self.cancelled = False
         self.process = None
+        self.model = ""
+        self.model_source = ""
+        self.delivery = None
+        self.allow_file_only = False
+        self.progress = lambda body, model: None
 
     def cancel(self):
         with self.lock:
             self.cancelled = True
-            if self.process and self.process.poll() is None:
-                # Each CLI owns its own process group, including any child tools.
+            if self.process and self.process.returncode is None:
+                # Don't poll/reap the launcher here. Its children may still hold the pipes.
                 try:
                     os.killpg(self.process.pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -102,23 +164,17 @@ class Invocation:
 
     def run(self, actor, prompt, workspace):
         agent = self.agents.get(actor)
-        if agent is None or agent.command is None:
-            raise RuntimeError(f"{actor} 已取消注册，重新注册后可以继续本轮。")
-        binary = executable(agent.command[0])
-        if not binary:
-            raise RuntimeError(f"未找到 {agent.name} 的启动命令，请检查本机安装或更新注册。")
-        stdin = prompt
-        if actor == "agy":
-            args = [binary, "--mode", "plan", "--sandbox", "--disable-slash-commands",
-                    "--input-format", "stream-json", "--output-format", "stream-json"]
-            stdin = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
-        elif actor == "codex":
-            args = [binary, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
-                    "-c", 'approval_policy="never"', "-c", 'mcp_servers.local_discussion={command="false",enabled=false}',
-                    "--json", "-"]
-        else:
-            args = [binary, *agent.command[1:]]
-            stdin = prompt + "\n"
+        if agent is None or not agent.command:
+            raise RuntimeError(f"{agent.name if agent else actor} 暂不可用，恢复安装或注册后可以继续本轮。")
+        adapter = agent.adapter
+        capabilities = adapter.capabilities
+
+        def progress(body, model):
+            if capabilities.streaming:
+                self.progress(body, model if capabilities.model_reporting else "")
+
+        args, reply = adapter.prepare(agent.command, prompt, workspace, progress)
+        binary = args[0]
         env = {**os.environ, "TONGXI_RESPONDER": "1", "NO_COLOR": "1"}
         env["PATH"] = os.pathsep.join([str(Path(binary).parent), env.get("PATH", os.defpath)])
         with self.lock:
@@ -126,42 +182,36 @@ class Invocation:
                 raise RuntimeError("本轮已停止。")
             self.process = subprocess.Popen(
                 args, cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, encoding="utf-8", errors="replace", start_new_session=True,
+                stderr=subprocess.PIPE, bufsize=0, start_new_session=True,
             )
-        try:
-            stdout, stderr = self.process.communicate(stdin, timeout=self.timeout)
-        except subprocess.TimeoutExpired:
-            self.cancel()
-            self.process.communicate()
-            raise RuntimeError(f"本轮已达五分钟时限，可从 {agent.name} 继续。")
-        if actor not in BUILTINS:
-            if self.process.returncode or not stdout.strip():
-                raise RuntimeError(f"{agent.name} 未能答复。{diagnostic(stderr)}")
-            return stdout.strip()
-        answer, error, complete = "", "", False
-        for line in stdout.splitlines():
+        # Optional local model queries run concurrently with generation.
+        selection = None
+        if capabilities.model_reporting and adapter.selection:
+            selection = model_queries.submit(adapter.selection, binary, workspace, env)
+        # On timeout, close the pipes and reap the CLI without another unbounded read.
+        with self.process as process:
             try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            if actor == "agy" and event.get("event") == "result":
-                result = event.get("result", {})
-                complete = str(result.get("status", "")).upper() == "SUCCESS"
-                answer = result.get("response") or ""
-                error = result.get("error") or ""
-            elif actor == "codex":
-                kind = event.get("type")
-                item = event.get("item", {})
-                if kind == "item.completed" and item.get("type") == "agent_message":
-                    answer = item.get("text", "")
-                elif kind == "turn.completed":
-                    complete = True
-                elif kind in ("error", "turn.failed"):
-                    reason = event.get("error") or event.get("message") or ""
-                    error = reason.get("message", "") if isinstance(reason, dict) else str(reason)
-        if self.process.returncode or not complete or not answer.strip():
-            reason = diagnostic(str(error) or stderr or stdout)
-            raise RuntimeError(f"{agent.name} 未能答复。{reason}")
+                answer, model, error = exchange(process, reply, self.timeout)
+            except subprocess.TimeoutExpired:
+                self.cancel()
+                limit = f"{self.timeout:g} 秒" if self.timeout % 60 else f"{self.timeout / 60:g} 分钟"
+                raise RuntimeError(f"{agent.name} 本次发言超时（上限 {limit}）。") from None
+            except (KeyError, TypeError, AttributeError, IndexError) as exc:
+                self.cancel()
+                raise RuntimeError(f"{agent.name} 的输出格式无法识别。") from exc
+            except Exception:
+                self.cancel()
+                raise
+        if process.returncode or (not answer.strip() and not self.allow_file_only):
+            raise RuntimeError(f"{agent.name} 未能答复。{diagnostic(error)}")
+        if model and capabilities.model_reporting:
+            self.model, self.model_source = model, "runtime"
+        elif selection is not None and not self.cancelled:
+            try:
+                selected = selection.result(timeout=0.5)
+            except FutureTimeout:
+                selection.cancel()
+                selected = ""
+            if selected:
+                self.model, self.model_source = selected, "selection"
         return answer.strip()

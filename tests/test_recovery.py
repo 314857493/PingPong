@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
+import local
 import peer
 import rooms
 import server
@@ -33,6 +34,8 @@ class Recovery(unittest.TestCase):
 
     def hub(self):
         hub = rooms.Rooms()
+        for key in ("agy", "codex"):
+            hub.registry.register(key, None, ["/bin/cat"])
         self.resources.callback(hub.db.close)
         self.resources.callback(hub.shutdown)
         hub.schedule = lambda room_id: None  # Tests explicitly advance the worker.
@@ -106,11 +109,13 @@ class Recovery(unittest.TestCase):
             hub.submit({"message": "直接接口", "note": True, "request_id": "  "})
 
     def test_optional_null_mcp_params_preserve_response_id(self):
+        port = self.serve(self.hub())
         requests = [{"jsonrpc": "2.0", "id": 17, "method": "ping", "params": None},
                     {"jsonrpc": "2.0", "id": 18, "method": "tools/list", "params": None}]
         proc = subprocess.run([sys.executable, "-B", str(APP / "peer.py"), "codex", "mcp"],
                               input="".join(json.dumps(r) + "\n" for r in requests),
-                              text=True, capture_output=True, check=True, timeout=4)
+                              text=True, capture_output=True, check=True, timeout=4,
+                              env={**os.environ, "TONGXI_PORT": str(port)})
         ping, catalog = map(json.loads, proc.stdout.splitlines())
         self.assertEqual(ping, {"jsonrpc": "2.0", "id": 17, "result": {}})
         self.assertEqual(catalog["id"], 18)
@@ -166,14 +171,44 @@ class Recovery(unittest.TestCase):
         self.assertEqual(directories, [empty, empty, str(APP), empty, empty])
         self.assertEqual(len(hub.turn(old["id"])["messages"]), 4)
 
+    def test_context_starts_after_queued_replies_and_survives_restart(self):
+        hub = rooms.Rooms()
+        try:
+            hub.schedule = lambda room: None
+            for key in ("agy", "codex"):
+                hub.registry.register(key, None, ["/bin/cat"])
+            base = {"actor": "codex", "target": "agy"}
+            old = hub.submit({**base, "message": "旧问题", "request_id": "old"})
+            hub.change_turn(old["id"], "stop")
+            base["room_id"] = old["room_id"]
+            hub.submit({**base, "message": "排队在前", "request_id": "ahead"})
+            current = hub.submit({**base, "message": "本轮问题", "request_id": "now"})
+            with patch.object(rooms.Invocation, "run", side_effect=["排队期间的答复", RuntimeError("中断")]):
+                hub.work(old["room_id"])
+            self.assertEqual(hub.turn(current["id"])["status"], "failed")
+        finally:
+            hub.shutdown()
+            hub.db.close()
+        resumed = self.hub()
+        with patch.object(rooms.Invocation, "run", side_effect=["补回的旧答复", "完成"]) as run:
+            for turn in (old, current):
+                resumed.change_turn(turn["id"], "retry")
+                resumed.work(turn["room_id"])
+                self.assertEqual(resumed.turn(turn["id"])["status"], "done")
+        prompt = run.call_args.args[1]
+        self.assertIn("排队期间的答复", prompt)
+        self.assertNotIn("补回的旧答复", prompt)
+
     def test_v1_migration_survives_reopening(self):
         db = sqlite3.connect(self.root / "rooms.sqlite3")
         db.executescript("""
             CREATE TABLE rooms(id TEXT PRIMARY KEY,title TEXT,workspace TEXT,created INTEGER,updated INTEGER);
             CREATE TABLE turns(id INTEGER PRIMARY KEY,token TEXT UNIQUE,room_id TEXT,plan TEXT,
                                step INTEGER,status TEXT,error TEXT,created INTEGER);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY,turn_id INTEGER,actor TEXT,body TEXT,created INTEGER);
             INSERT INTO rooms VALUES('r1','old','',1,1),('r2','bound','/old/project',1,1);
             INSERT INTO turns VALUES(1,'a','r1','[]',0,'done','',1),(2,'b','r2','[]',0,'done','',1);
+            INSERT INTO messages VALUES(1,1,'codex','旧记录',1);
         """)
         db.close()
         for _ in range(2):
@@ -181,14 +216,15 @@ class Recovery(unittest.TestCase):
             try:
                 self.assertEqual(hub.turn(1)["workspace"], "")
                 self.assertEqual(hub.turn(2)["workspace"], "/old/project")
+                old = hub.turn(1)["messages"][0]
+                self.assertEqual((old["body"], old["model"], old["model_source"]), ("旧记录", "", ""))
                 hub.submit({"message": "补充", "note": True, "room_id": "r1",
                             "workspace": str(APP), "request_id": "follow"})
             finally:
                 hub.shutdown()
                 hub.db.close()
 
-    def test_mcp_cancel_detaches_and_stop_retries_same_turn(self):
-        hub = self.hub()
+    def serve(self, hub):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         httpd.rooms = hub
         port = httpd.server_port
@@ -196,6 +232,116 @@ class Recovery(unittest.TestCase):
         self.resources.callback(httpd.server_close)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         self.resources.callback(httpd.shutdown)
+        return port
+
+    def test_sse_resume_replaces_partial_text_and_commits_once(self):
+        hub = self.hub()
+        port = self.serve(hub)
+        turn = hub.submit({"message": "问题", "participants": ["agy", "codex"], "request_id": "sse"})
+
+        def connect():
+            client = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            self.resources.callback(client.close)
+            client.request("GET", "/api/events?room=" + turn["room_id"])
+            resp = self.resources.enter_context(client.getresponse())
+            self.assertEqual(resp.headers.get_content_type(), "text/event-stream")
+            self.assertTrue(resp.readline().startswith(b"retry:"))
+            self.assertEqual(resp.readline(), b"\n")
+            return resp
+
+        def read(resp, kind):
+            self.assertEqual(resp.readline(), f"event: {kind}\n".encode())
+            line = resp.readline()
+            self.assertTrue(line.startswith(b"data: "))
+            self.assertEqual(resp.readline(), b"\n")
+            return json.loads(line[6:])
+
+        def run(inv, actor, prompt, cwd):
+            self.assertEqual(actor, "agy")
+            first = connect()
+            self.assertEqual(read(first, "snapshot")["drafts"], [])
+            inv.progress("正在", "example")
+            delta = read(first, "delta")
+            self.assertEqual(delta["turn"], turn["id"])
+            self.assertEqual(delta["changes"][0]["body"], "正在")
+            first.close()
+            inv.progress("正在起草", "example")
+            self.assertEqual(len(hub.turn(turn["id"])["messages"]), 1)
+            self.assertEqual(next(hub.events(""))[1]["drafts"], [])
+            resumed = connect()
+            streams.append(resumed)
+            draft, = read(resumed, "snapshot")["drafts"]
+            self.assertEqual((draft["actor"], draft["body"], draft["model"]), ("agy", "正在起草", "example"))
+            inv.progress("正在起草中", "example")
+            self.assertEqual(read(resumed, "delta")["changes"][0]["body"], "中")
+            inv.progress("完成\n[[PP:EN", "example")
+            reset, = read(resumed, "delta")["changes"]
+            self.assertTrue(reset["reset"])
+            self.assertEqual(reset["body"], "完成")
+            return "完成\n[[PP:END]]"
+
+        streams = []
+        with patch.object(rooms.Invocation, "run", run):
+            hub.work(turn["room_id"])
+        final = read(streams[0], "snapshot")
+        self.assertEqual(final["drafts"], [])
+        stored, = final["room"]["turns"]
+        self.assertEqual(stored["status"], "done")
+        self.assertEqual([m["body"] for m in stored["messages"]], ["问题", "完成"])
+
+    def test_web_and_http_follow_the_original_pair_without_adding_a_default_agent(self):
+        hub = self.hub()
+        hub.registry.register("guest", "助手", ["/bin/echo"])
+        initial = hub.submit({"message": "邀请", "actor": "codex", "target": "guest", "request_id": "a"})
+        room = initial["room_id"]
+        hub.submit({"message": "记录", "note": True, "room_id": room, "request_id": "note"})
+        self.assertEqual(hub.room(room)["participants"], ["codex", "guest"])
+        follow = hub.submit({"message": "继续", "room_id": room, "request_id": "b"})
+        self.assertEqual(follow["participants"], ["codex", "guest"])
+        self.assertNotIn("agy", follow["actors"])
+        for i, bad in enumerate([{"note": "false"}, {"room_id": []}, {"workspace": {}},
+                                 {"note": True, "target": "codex"}]):
+            with self.assertRaises(rooms.Problem):
+                hub.submit({"message": "不生效", "room_id": room, "request_id": str(i), **bad})
+        self.assertEqual(hub.turn(follow["id"])["status"], "queued")
+
+    def test_unrelated_sse_updates_only_send_rooms_and_history_cost_is_constant_in_queries(self):
+        hub = self.hub()
+        turn = hub.submit({"message": "开始", "note": True, "request_id": "a"})
+        for i in range(30):
+            hub.submit({"message": str(i), "note": True, "room_id": turn["room_id"], "request_id": str(i)})
+        statements = []
+        hub.db.set_trace_callback(statements.append)
+        try:
+            history = hub.room(turn["room_id"])["turns"]
+        finally:
+            hub.db.set_trace_callback(None)
+        self.assertLessEqual(len(statements), 3)
+        self.assertEqual([t["messages"][0]["body"] for t in history], ["开始", *map(str, range(30))])
+        events = hub.events(turn["room_id"], heartbeat=.01)
+        self.assertEqual(next(events)[0], "snapshot")
+        hub.submit({"message": "别的房间", "note": True, "request_id": "other"})
+        kind, data = next(events)
+        self.assertEqual((kind, list(data)), ("rooms", ["rooms"]))
+        hub.submit({"message": "新发言", "room_id": turn["room_id"], "note": True, "request_id": "new"})
+        hub.submit({"message": "又一个房间", "note": True, "request_id": "more"})
+        kind, data = next(events)
+        self.assertEqual(kind, "snapshot")
+        self.assertEqual(data["room"]["turns"][-1]["messages"][0]["body"], "新发言")
+
+    def test_missing_turn_returns_permanent_error_to_mcp(self):
+        port = self.serve(self.hub())
+        with patch.object(local, "PORT", port):
+            frame = peer.rpc("codex", {"id": 3, "method": "tools/call", "params": {
+                "name": "wait_for_reply", "arguments": {"turn_id": 999}}})
+        self.assertTrue(frame["result"]["isError"])
+        payload = json.loads(frame["result"]["content"][0]["text"])
+        self.assertEqual((payload["http_status"], payload["phase"]), (404, "rejected"))
+        self.assertNotIn("next", payload)
+
+    def test_mcp_cancel_detaches_and_stop_retries_same_turn(self):
+        hub = self.hub()
+        port = self.serve(hub)
         wait_entered, wait_left = threading.Event(), threading.Event()
         real_turn = hub.turn
 

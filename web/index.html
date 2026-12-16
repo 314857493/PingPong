@@ -54,7 +54,9 @@
           <fieldset class="roster"><legend class="sr-only">本轮参与者</legend><div id="participants"></div></fieldset>
           <form id="composer" class="composer">
             <label class="sr-only" for="message">讨论内容</label>
-            <textarea id="message" rows="2" maxlength="32000" placeholder="输入你想讨论的问题…" enterkeyhint="send"></textarea>
+            <textarea id="message" rows="2" maxlength="32000" placeholder="输入你想讨论的问题…" enterkeyhint="send"
+                      aria-autocomplete="list" aria-haspopup="listbox" aria-controls="mention-menu"></textarea>
+            <div id="mention-menu" class="mention-menu" role="listbox" aria-label="点名参与者" hidden></div>
             <div class="composer-tools">
               <div class="first-speaker">
                 <button type="button" id="first" aria-haspopup="menu" aria-controls="speaker-menu" aria-expanded="false" disabled>请选择参与者</button>

@@ -1,0 +1,3 @@
+- insert:
+    - id: pingpong-stream
+      name: ./dsh-stream.mjs

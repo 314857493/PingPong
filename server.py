@@ -2,25 +2,27 @@
 
 import json
 import os
-import re
 import select
 import signal
 import socket
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from local import APP_NAME, BASE, PORT, SERVICE, URL
+from adapters import ADAPTERS
+from api import Subscription, dispatch
+from local import API, APP_NAME, BASE, PORT, URL
 from rooms import Problem, Rooms
 
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-          "/style.css": ("style.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml"),
-          "/icons/antigravity.svg": ("icons/antigravity.svg", "image/svg+xml"),
-          "/icons/codex.png": ("icons/codex.png", "image/png"),
-          "/icons/claude-code.png": ("icons/claude-code.png", "image/png"),
-          "/icons/cursor.png": ("icons/cursor.png", "image/png"),
-          "/icons/dsh.png": ("icons/dsh.png", "image/png")}
+          "/style.css": ("style.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml")}
+for adapter in ADAPTERS.values():
+    if adapter.icon:
+        kind = "image/svg+xml" if adapter.icon.endswith(".svg") else "image/png"
+        ASSETS["/icons/" + adapter.icon] = ("icons/" + adapter.icon, kind)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -68,50 +70,68 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem("请求应为 JSON 对象。")
         return data
 
+    def stream(self, subscription):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(b"retry: 1200\n\n")
+        try:
+            for kind, data in self.server.rooms.events(subscription.room_id, limit=subscription.limit):
+                if self.disconnected():
+                    return
+                if kind == "heartbeat":
+                    self.wfile.write(b": keepalive\n\n")
+                    continue
+                payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                self.wfile.write(f"event: {kind}\ndata: {payload}\n\n".encode())
+                if kind == "delta":
+                    # Coalesce bursts per subscriber without delaying the CLI or the room.
+                    time.sleep(.04)
+        except Problem:
+            self.wfile.write(b"event: missing\ndata: {}\n\n")
+
     def route(self):
-        self.check_host()
         parts = urlsplit(self.path)
         path = parts.path
-        query = parse_qs(parts.query)
-        room_match = re.fullmatch(r"/api/rooms/([0-9a-f]{16})", path)
-        turn_match = re.fullmatch(r"/api/turns/(\d+)(?:/(stop|retry))?", path)
-        rooms = self.server.rooms
-        if self.command == "GET":
-            if path in ASSETS:
-                name, kind = ASSETS[path]
-                return self.respond(200, (BASE / "web" / name).read_bytes(), kind)
-            if path == "/api/health":
-                return self.respond(200, {"service": SERVICE})
-            if path == "/api/rooms":
-                return self.respond(200, {"rooms": rooms.list_rooms()})
-            if path == "/api/agents":
-                return self.respond(200, {"agents": rooms.list_agents()})
-            if path == "/api/snapshot":
-                return self.respond(200, rooms.snapshot(query.get("room", [""])[0],
-                                                        query.get("since", [""])[0], 22))
-            if room_match:
-                return self.respond(200, rooms.room(room_match[1]))
-            if turn_match and not turn_match[2]:
-                wait = min(25, max(0, int(query.get("wait", ["0"])[0])))
-                return self.respond(200, rooms.turn(int(turn_match[1]), wait, self.disconnected))
-        elif self.command == "POST":
-            data = self.payload()
-            if path == "/api/turns":
-                if self.headers.get("Origin") and data.get("actor", "you") != "you":
-                    raise Problem("网页发言使用你的身份。", 403)
-                return self.respond(200, rooms.submit(data))
-            if turn_match and turn_match[2]:
-                return self.respond(200, rooms.change_turn(int(turn_match[1]), turn_match[2]))
-        raise Problem("找不到该资源。", 404)
+        self.versioned = path.startswith(API + "/")
+        self.check_host()
+        if self.command == "GET" and path in ASSETS:
+            name, kind = ASSETS[path]
+            return self.respond(200, (BASE / "web" / name).read_bytes(), kind)
+        if not path.startswith("/api/"):
+            raise Problem("找不到该资源。", 404)
+        query = {key: values[0] for key, values in parse_qs(parts.query, keep_blank_values=self.versioned).items()}
+        data = {}
+        if self.command == "POST":
+            if not self.versioned or self.headers.get("Content-Length", "0") != "0":
+                data = self.payload()
+            token = data.get("request_id")
+            if isinstance(token, str) and token.strip() and len(token) <= 100:
+                self.request_id = token
+        status, result = dispatch(self.server.rooms, self.command, path, query, data,
+                                  bool(self.headers.get("Origin")), self.disconnected)
+        if isinstance(result, Subscription):
+            return self.stream(result)
+        return self.respond(status, result)
+
+    def problem(self, exc):
+        if self.versioned:
+            return self.respond(exc.status, {"error": {"code": exc.code, "message": str(exc)},
+                                             "request_id": self.request_id or uuid.uuid4().hex})
+        return self.respond(exc.status, {"error": str(exc)})
 
     def do_GET(self):
+        self.versioned, self.request_id = False, None
         try:
             try:
                 self.route()
             except Problem as exc:
-                self.respond(exc.status, {"error": str(exc)})
+                self.problem(exc)
             except (ValueError, UnicodeError, TypeError):
-                self.respond(400, {"error": "请求格式有误。"})
+                self.problem(Problem("请求格式有误。"))
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass  # Navigation aborts outstanding long polls.
 

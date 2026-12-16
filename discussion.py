@@ -2,13 +2,12 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List
 
 
 PARALLELISM = 3
 MAX_FOLLOWUPS = 2
-TURN_SECONDS = 300
 
 # Only unambiguous requests take a shortcut. The opening speaker can also
 # recognize casual conversation and clarification requests in any language.
@@ -23,6 +22,15 @@ _SUMMARY = re.compile(r"总结|归纳|汇总|(?:最后|给|形成|得出|达成)
                       r"\bsummari[sz]e\b|\bconsensus\b", re.I)
 _NO_SUMMARY = re.compile(r"(?:不用|无需|不必|不要|别|免去|不需要).{0,5}(?:总结|归纳|汇总|结论)|\bno summary\b", re.I)
 _SIGNAL = re.compile(r"(?:^|\n)[ \t]*\[\[PP:([^\]\n]*)\]\][ \t]*$", re.I)
+
+
+def visible_draft(text):
+    """Hold back even a split control line while the CLI is still generating it."""
+    before, _, tail = text.rstrip().rpartition("\n")
+    token = tail.lstrip()[:5].upper()
+    if "[[PP:".startswith(token):
+        return before.rstrip()
+    return text.rstrip()
 
 
 def addressed(text, members, agents):
@@ -58,9 +66,13 @@ class Schedule:
     closing: bool = False
     followups: int = 0
     reply_to: str = ""
+    steps: list = field(default_factory=list)
+    output: str = ""
 
     @classmethod
-    def start(cls, members, text, agents, sender):
+    def start(cls, members, text, agents, sender, *, steps=None, output=""):
+        if steps:
+            return cls([s["agent"] for s in steps], "handoff", steps=steps)
         if not members:
             return cls([], "note")
         stop = _STOP.match(text) if sender == "you" else None
@@ -68,14 +80,14 @@ class Schedule:
             return cls([], "stop")
         speakers = addressed(text, members, agents) if sender == "you" or len(members) > 1 else members
         if len(speakers) == 1:
-            return cls(speakers, "direct")
-        if len(text) <= 80 and _CHAT.fullmatch(text):
+            return cls(speakers, "direct", output=output)
+        if not output and len(text) <= 80 and _CHAT.fullmatch(text):
             return cls(speakers[:1], "chat")
         summary = speakers[0] if _SUMMARY.search(text) and not _NO_SUMMARY.search(text) else ""
         mode = "poll" if _POLL.search(text) else "discuss"
-        if stop and mode == "discuss" and not summary:
+        if stop and not output and mode == "discuss" and not summary:
             return cls(speakers[:1], "direct")
-        return cls(speakers, mode, summary)
+        return cls(list(speakers), mode, summary, output=output)
 
     @classmethod
     def load(cls, row):
@@ -89,6 +101,8 @@ class Schedule:
         return json.dumps(vars(self), ensure_ascii=False)
 
     def stage(self, step):
+        if self.mode == "handoff":
+            return "handoff"
         if self.closing and step == len(self.actors) - 1:
             return "close"
         if self.mode == "poll":
@@ -105,11 +119,30 @@ class Schedule:
         size = PARALLELISM if self.stage(step) == "poll" else 1
         return self.actors[step:step + size]
 
+    def refresh(self, step, available):
+        """Keep completed slots and the original invitation intact when a member goes offline."""
+        if self.mode not in ("discuss", "poll") or self.closing or self.output:
+            return
+        pending = [actor for actor in self.actors[step:] if actor in available]
+        if not pending:
+            # No substitute for the outstanding request. Leave it retryable.
+            return
+        if self.actors[step] != pending[0]:
+            self.reply_to = ""
+        self.actors[step:] = pending
+        if self.summarize and self.summarize not in available:
+            self.summarize = pending[0] if len(self.actors) > 1 else ""
+
     def accept(self, step, actor, answer):
         """Commit one completed slot. Unfinished slots remain retryable in the tail."""
         stage = self.stage(step)
         if stage == "poll":
             self.actors.insert(step, self.actors.pop(self.actors.index(actor, step)))
+        if self.output:
+            if step + 1 == len(self.actors) and self.summarize and not self.closing:
+                self.actors.append(self.summarize)
+                self.closing = True
+            return answer
         if self.mode not in ("discuss", "poll", "legacy"):
             return answer
         self.reply_to = ""
@@ -145,3 +178,15 @@ class Schedule:
             self.actors.append(self.summarize)
             self.closing = True
         return answer
+
+
+def participants(row):
+    # Older rows stored the entire outward and return sequence in plan.
+    return list(dict.fromkeys(json.loads(row["plan"])))
+
+
+def discussion_members(sender, invited):
+    """A direct client invitation stores only its recipient. Include both sides on a web follow-up."""
+    if len(invited) == 1 and sender != "you" and sender not in invited:
+        return [sender, *invited]
+    return invited

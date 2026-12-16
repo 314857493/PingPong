@@ -1,23 +1,25 @@
 "use strict";
 
 const $ = (selector) => document.querySelector(selector);
+const apiRoot = "/api/v1";
+const legacyRoot = "/api";
 const appName = $(".brand strong").textContent;
 let choices = [], names = new Map([["you", "你"]]);
 let selected = [], catalogKey = "";
 const selections = new Map();
-const logos = new Map([["agy", "/icons/antigravity.svg"], ["codex", "/icons/codex.png"],
-                       ["claude code", "/icons/claude-code.png"], ["cursor", "/icons/cursor.png"],
-                       ["dsh", "/icons/dsh.png"]]);
+let logos = new Map();
 const stream = $("#stream");
 const input = $("#message");
 const firstSpeaker = $("#first");
 const speakerMenu = $("#speaker-menu");
+const mentionMenu = $("#mention-menu");
+let mention = null;
 const narrow = matchMedia("(max-width: 680px)");
 const clock = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
 const dayLabel = new Intl.DateTimeFormat("zh-CN", {month: "long", day: "numeric", weekday: "short"});
 const drafts = new Map();
 const pendingSends = new Map();
-let roomId = "", guide = false, controller, online = false, posting = false;
+let roomId = "", guide = false, events, timeline, liveTurn, online = false, posting = false;
 let roomList = [], lastDisplay = "", lastActivity = "";
 
 function element(tag, className, text) {
@@ -39,7 +41,7 @@ function icon(name) {
 }
 
 function avatar(actor) {
-  const src = logos.get(actor) || logos.get(agentName(actor).toLowerCase());
+  const src = logos.get(actor);
   const mark = element("span", "avatar " + (src ? "branded" : actor === "you" ? "you" : "guest"));
   mark.setAttribute("aria-hidden", "true");
   if (src) {
@@ -59,21 +61,45 @@ function agentName(id) {
 function speakerIdentity(id) {
   const label = element("span", "speaker-identity");
   if (id) label.append(avatar(id));
-  label.append(element("span", "speaker-name", id ? agentName(id) : "请选择参与者"));
+  label.append(element("span", "speaker-name", id ? agentName(id) : (choices.length ? "请选择参与者" : "暂无可用的 Agent")));
   return label;
 }
 
-function positionSpeakerMenu() {
-  if (speakerMenu.hidden) return;
-  const rect = firstSpeaker.getBoundingClientRect();
+function positionMenu(menu, rect, preferAbove = false) {
   const viewport = window.visualViewport;
   const top = viewport?.offsetTop || 0;
+  const left = viewport?.offsetLeft || 0;
   const above = rect.top - top - 14;
   const below = top + (viewport?.height || window.innerHeight) - rect.bottom - 14;
-  speakerMenu.style.removeProperty("--menu-space");
-  const opensAbove = below < speakerMenu.offsetHeight && above > below;
-  speakerMenu.classList.toggle("above", opensAbove);
-  speakerMenu.style.setProperty("--menu-space", Math.max(0, opensAbove ? above : below) + "px");
+  menu.style.removeProperty("--menu-space");
+  const height = menu.offsetHeight;
+  const opensAbove = (preferAbove && above >= height) || (below < height && above > below);
+  menu.style.setProperty("--menu-space", Math.max(0, opensAbove ? above : below) + "px");
+  const limit = left + (viewport?.width || window.innerWidth) - menu.offsetWidth - 8;
+  menu.style.left = Math.max(left + 8, Math.min(rect.left, limit)) + "px";
+  menu.style.top = (opensAbove ? rect.top - 6 - menu.offsetHeight : rect.bottom + 6) + "px";
+}
+
+function positionMenus() {
+  if (!speakerMenu.hidden) positionMenu(speakerMenu, firstSpeaker.getBoundingClientRect());
+  if (!mention) return;
+  // A textarea has no DOM range for the @. Measure the same wrapping at its text width.
+  const measure = element("div", "mention-measure");
+  const marker = element("span", "", input.value.slice(mention.start));
+  measure.style.width = input.clientWidth + "px";
+  measure.append(input.value.slice(0, mention.start), marker);
+  input.after(measure);
+  const line = marker.getClientRects()[0];
+  measure.remove();
+  const box = input.getBoundingClientRect();
+  const top = box.top + line.top - input.scrollTop;
+  if (top >= box.bottom || top + line.height <= box.top) return closeMentions();
+  positionMenu(mentionMenu, {left: box.left + line.left - 8, top, bottom: top + line.height}, true);
+}
+
+function adjacentOption(row, key) {
+  if (key === "ArrowDown") return row.nextElementSibling || row.parentElement.firstElementChild;
+  return row.previousElementSibling || row.parentElement.lastElementChild;
 }
 
 function openSpeakerMenu(focusId = selected[0]) {
@@ -91,13 +117,69 @@ function openSpeakerMenu(focusId = selected[0]) {
   speakerMenu.replaceChildren(...rows);
   speakerMenu.hidden = false;
   firstSpeaker.setAttribute("aria-expanded", "true");
-  positionSpeakerMenu();
+  positionMenus();
   (rows.find(row => row.value === focusId) || speakerMenu.querySelector('[aria-checked="true"]')).focus();
 }
 
 function closeSpeakerMenu() {
   speakerMenu.hidden = true;
   firstSpeaker.setAttribute("aria-expanded", "false");
+}
+
+function closeMentions() {
+  mention = null;
+  mentionMenu.hidden = true;
+  input.removeAttribute("aria-activedescendant");
+}
+
+function highlightMention(row) {
+  mention.active?.setAttribute("aria-selected", "false");
+  mention.active = row;
+  row.setAttribute("aria-selected", "true");
+  input.setAttribute("aria-activedescendant", row.id);
+}
+
+function updateMentions() {
+  const end = input.selectionStart;
+  // Keep the address boundary in sync with discussion.addressed (including 请@ and email).
+  const match = input.value.slice(0, end).match(/(?:^|[^\w@＠])[@＠]([^@＠\n]*)$/);
+  if (!match || end !== input.selectionEnd || document.activeElement !== input) return closeMentions();
+  const query = match[1].toLowerCase();
+  const matches = choices.filter(({id, name}) => selected.includes(id) &&
+    (id.startsWith(query) || name.toLowerCase().startsWith(query)));
+  if (!matches.length) return closeMentions();
+
+  const rows = matches.map(({id, name}) => {
+    const row = element("div", "mention-option");
+    row.id = "mention-option-" + id;
+    row.dataset.id = id;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", "false");
+    row.append(speakerIdentity(id));
+    if (id !== name.toLowerCase()) row.append(element("span", "mention-id", "@" + id));
+    return row;
+  });
+  mention = {start: end - match[1].length - 1, end};
+  mentionMenu.replaceChildren(...rows);
+  mentionMenu.hidden = false;
+  mentionMenu.scrollTop = 0;
+  highlightMention(rows[0]);
+  positionMenus();
+}
+
+function insertMention(row) {
+  const {start, end} = mention;
+  const id = row.dataset.id, name = agentName(id);
+  // An ID also disambiguates custom agents with the same display name.
+  const alias = name.toLowerCase();
+  const ambiguous = [...names].some(([key, label]) => key !== id && (key === alias || label.toLowerCase() === alias));
+  const address = "@" + (ambiguous ? id : name);
+  const next = input.value[end] || "";
+  const separator = /[\n\t，。！？、：,.!?:]/.test(next) ? "" : " ";
+  closeMentions();
+  input.setRangeText(address + separator, start, next === " " ? end + 1 : end, "end");
+  updateInput();
+  showError("");
 }
 
 function drawChoices() {
@@ -114,6 +196,7 @@ function drawChoices() {
     label.append(checkbox, mark, element("span", "choice-name", agent.name));
     roster.append(label);
 
+    if (choices.length < 2) continue;
     const example = element("div", "example"), heading = element("div", "example-title");
     heading.append(avatar(agent.id), element("h2", "", "在 " + agent.name + " 里"));
     const peers = choices.filter(a => a.id !== agent.id).slice(0, 2).map(a => a.name);
@@ -124,6 +207,11 @@ function drawChoices() {
     example.append(heading, line);
     examples.append(example);
   }
+  $("#intro p").textContent = choices.length ? "和大家聊聊，或用 @ 点名提问。" :
+    "安装受支持的客户端，或用 peer.py agents add 接入本机命令。";
+  $(".roster").hidden = !choices.length;
+  $(".guide-inner > p").textContent = choices.length >= 2 ?
+    "在工作会话里点名邀请参与者，答复会回到发起会话。" : "接入两位或更多 Agent 后，就可以从工作会话发起邀请。";
   $("#participants").replaceChildren(roster);
   $("#client-examples").replaceChildren(examples);
 }
@@ -133,11 +221,12 @@ function selectMembers(ids) {
   for (const box of $("#participants").querySelectorAll("input")) box.checked = selected.includes(box.value);
   firstSpeaker.disabled = selected.length < 2;
   firstSpeaker.replaceChildren(speakerIdentity(selected[0]));
-  if (selected.length) firstSpeaker.append(element("span", "speaker-suffix", "先发言"));
+  if (selected.length > 1) firstSpeaker.append(element("span", "speaker-suffix", "先发言"));
   if (!firstSpeaker.disabled) firstSpeaker.append(icon("down"));
   if (firstSpeaker.disabled) closeSpeakerMenu();
   else if (!speakerMenu.hidden) openSpeakerMenu(document.activeElement.value);
   updateInput();
+  if (mention) updateMentions();
 }
 
 function syncAgents(agents, room) {
@@ -145,17 +234,13 @@ function syncAgents(agents, room) {
   const changed = key !== catalogKey;
   if (changed) {
     catalogKey = key;
+    timeline?.nodes.clear();
     names = new Map([["you", "你"], ...agents.map(a => [a.id, a.name])]);
+    logos = new Map(agents.filter(a => a.icon).map(a => [a.id, a.icon]));
     choices = agents.filter(a => a.available);
     drawChoices();
   }
-  let ids = selections.get(roomId);
-  if (!ids) {
-    const turn = room?.turns.slice().reverse().find(t => t.participants.length);
-    ids = turn ? [...turn.participants] : choices.map(a => a.id);
-    const sender = turn?.messages[0]?.actor;
-    if (turn?.participants.length === 1 && sender !== "you" && !ids.includes(sender)) ids.unshift(sender);
-  }
+  const ids = selections.get(roomId) || (room?.participants?.length ? room.participants : choices.map(a => a.id));
   if (changed || JSON.stringify(ids) !== JSON.stringify(selected)) selectMembers(ids);
 }
 
@@ -163,7 +248,7 @@ async function api(path, options = {}) {
   const response = await fetch(path, {cache: "no-store", ...options});
   const data = await response.json();
   if (!response.ok) {
-    const error = new Error(data.error || "本机服务暂时无法处理请求。");
+    const error = new Error(data.error?.message || data.error || "本机服务暂时无法处理请求。");
     error.status = response.status;
     throw error;
   }
@@ -277,17 +362,26 @@ function markdown(text) {
   return result;
 }
 
-function messageNode(message, conclusion) {
-  const article = element("article", "message");
+function messageNode(message, conclusion, streaming = false) {
+  const article = element("article", streaming ? "message streaming" : "message");
   article.dataset.actor = message.actor;
   const column = element("div");
   const header = element("header", "message-head");
   const timestamp = new Date(message.created);
   const when = element("time", "", clock.format(timestamp));
   when.dateTime = timestamp.toISOString();
-  header.append(element("strong", "", agentName(message.actor)), when);
+  header.append(element("strong", "", agentName(message.actor)));
+  if (message.model) {
+    const model = element("span", "message-model", message.model);
+    if (message.model_source === "selection") {
+      model.append("（已选）");
+      model.title = "客户端当前选用的模型，本次回复未返回具体型号";
+    }
+    header.append(model);
+  }
+  header.append(when);
   if (conclusion) header.append(element("span", "conclusion", "讨论总结"));
-  column.append(header, markdown(message.body));
+  column.append(header, streaming ? element("div", "message-body", message.body) : markdown(message.body));
   article.append(avatar(message.actor), column);
   return article;
 }
@@ -310,9 +404,42 @@ function turnStatus(turn) {
   return row;
 }
 
-function drawRoom(room) {
+function showDraft(message) {
+  const {nodes, row, speakers} = liveTurn;
+  const {actor, body, reset, model} = message;
+  const node = nodes.get(actor);
+  if (node && !reset) {
+    node.querySelector(".message-body").firstChild.appendData(body);
+    const label = node.querySelector(".message-model");
+    if (label?.textContent !== model) {
+      if (label) label.remove();
+      if (model) node.querySelector("time").before(element("span", "message-model", model));
+    }
+    return;
+  }
+  if (body) {
+    const next = messageNode(message, false, true);
+    if (node) node.replaceWith(next);
+    else row.before(next);
+    nodes.set(actor, next);
+  } else {
+    node?.remove();
+    nodes.delete(actor);
+  }
+  const waiting = speakers.filter(id => !nodes.has(id)).map(agentName);
+  const label = row.querySelector("span");
+  label.hidden = row.querySelector("i").hidden = !waiting.length;
+  label.textContent = waiting.length ? waiting.join("、") + " 正在思考…" : "";
+}
+
+function nearEnd() {
+  return stream.scrollHeight - stream.scrollTop - stream.clientHeight < 95;
+}
+
+function drawRoom(room, previews = []) {
+  liveTurn = null;
   const fresh = room?.id !== lastDisplay;
-  const atEnd = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 95;
+  const atEnd = nearEnd();
   const top = stream.scrollTop;
   const content = document.createDocumentFragment();
   const activeLabels = [];
@@ -326,21 +453,36 @@ function drawRoom(room) {
     project.append(icon("folder"), room.workspace);
     content.append(project);
   }
+  function appendStatus(turn) {
+    const row = turnStatus(turn);
+    content.append(row);
+    if (turn.status === "running") {
+      liveTurn = {id: turn.id, speakers: turn.speakers, row, nodes: new Map()};
+      previews.forEach(showDraft);
+      activeLabels.push(turn.speakers.map(agentName).join("、") + " 正在发言");
+    }
+  }
+
   let previousDay = "";
   for (const turn of room?.turns || []) {
-    for (const m of turn.messages) {
+    const detached = turn.id < timeline.before;
+    if (detached) content.append(element("blockquote", "retry-question", "“" + turn.messages[0].body + "”"));
+    for (const m of detached ? turn.messages.slice(1) : turn.messages) {
       const date = new Date(m.created);
       if (date.toDateString() !== previousDay) {
         previousDay = date.toDateString();
         content.append(element("div", "date-line", dayLabel.format(date)));
       }
       const conclusion = turn.summary && m === turn.messages[turn.messages.length - 1];
-      content.append(messageNode(m, conclusion));
+      let node = timeline.nodes.get(m.id);
+      if (!node) {
+        node = messageNode(m, conclusion);
+        node.dataset.message = m.id;
+        timeline.nodes.set(m.id, node);
+      }
+      content.append(node);
     }
-    if (turn.status !== "done") {
-      content.append(turnStatus(turn));
-      if (turn.status === "running") activeLabels.push(turn.speakers.map(agentName).join("、") + " 正在发言");
-    }
+    if (turn.status !== "done") appendStatus(turn);
   }
   $("#transcript").replaceChildren(content);
   const activity = activeLabels.filter(Boolean).join("，");
@@ -360,38 +502,165 @@ function setDrawer(open) {
   if (active) $("#new-room").focus();
 }
 
-async function watch(signal) {
-  let revision = "";
-  while (!signal.aborted) {
-    const query = new URLSearchParams({room: roomId, since: revision});
-    try {
-      const data = await api("/api/snapshot?" + query, {signal});
-      if (signal.aborted) break;
-      if (!online) connection(true);
-      if (!data.unchanged) {
-        roomList = data.rooms;
-        syncAgents(data.agents, data.room);
-        drawHistory();
-        drawRoom(data.room);
-      }
-      revision = data.revision;
-    } catch (error) {
-      if (signal.aborted) break;
-      if (error.status === 404 && roomId) {
-        window.location.hash = "";
-        break;
-      }
-      connection(false);
-      await new Promise(resolve => setTimeout(resolve, 1100));
-    }
+function readingPosition() {
+  if (!timeline || nearEnd()) return null;
+  const edge = stream.getBoundingClientRect().top;
+  for (const node of stream.querySelectorAll("[data-message]")) {
+    const rect = node.getBoundingClientRect();
+    if (rect.bottom > edge) return {id: Number(node.dataset.message), top: rect.top};
   }
+  return null;
+}
+
+function renderTimeline() {
+  const {room, turns, before, previews, nodes, restore} = timeline;
+  const visible = [...turns.values()].filter(t => !before || t.id >= before).sort((a, b) => a.id - b.id);
+  // Keep an older retry and its result accessible until its page is loaded or
+  // the next question arrives. Never render a second copy in the transcript.
+  const retry = turns.get(timeline.retry);
+  if (retry && retry.id < before) visible.push(retry);
+  drawRoom({...room, turns: visible}, [...previews.values()]);
+  if (restore) {
+    const anchor = nodes.get(restore.id);
+    if (anchor) stream.scrollTop += anchor.getBoundingClientRect().top - restore.top;
+    if (anchor || !before) timeline.restore = null;
+  }
+  if (timeline.restore || stream.scrollTop < 120) loadEarlier();
+}
+
+async function loadEarlier() {
+  const current = timeline;
+  if (!current?.before || current.loading) return;
+  current.loading = true;
+  try {
+    const older = await api(apiRoot + "/rooms/" + current.room.id + "?before=" + current.before);
+    if (current !== timeline) return;
+    // An SSE update may already contain a newer version of a retried turn.
+    for (const turn of older.turns) {
+      if (!current.turns.has(turn.id)) current.turns.set(turn.id, turn);
+    }
+    current.before = older.next_before;
+    current.restore ||= readingPosition();
+    current.loading = false;
+    renderTimeline();
+  } catch (error) {
+    current.loading = false;
+    if (current === timeline) showError(error.message);
+  }
+}
+
+stream.addEventListener("scroll", () => {
+  if (stream.scrollTop < 120) loadEarlier();
+});
+
+function receiveRoom(data, snapshot) {
+  if (!online) connection(true);
+  roomList = data.rooms;
+  syncAgents(data.agents, data.room);
+  drawHistory();
+  if (!data.room) return drawRoom(null);
+  if (snapshot) {
+    timeline = {turns: new Map(), nodes: new Map(), before: data.room.next_before, restore: readingPosition()};
+  }
+  timeline.room = data.room;
+  timeline.running = data.running;
+  if (data.running && data.running < timeline.before) timeline.retry = data.running;
+  else if (data.room.turns.some(turn => turn.id >= timeline.before)) timeline.retry = null;
+  timeline.previews = new Map(data.drafts.map(m => [m.actor, m]));
+  if (data.active_turn) timeline.turns.set(data.active_turn.id, data.active_turn);
+  for (const turn of data.room.turns) timeline.turns.set(turn.id, turn);
+  renderTimeline();
+}
+
+async function watchLegacy(session) {
+  let since = "";
+  while (events === session) {
+    const query = new URLSearchParams({room: roomId, since});
+    const data = await api(legacyRoot + "/snapshot?" + query, {signal: session.signal});
+    if (events !== session || data.unchanged) continue;
+    since = data.revision;
+    const room = data.room;
+    if (room && !room.participants) {
+      const last = [...room.turns].reverse().find(t => t.participants?.length);
+      const members = last?.participants || [];
+      const from = last?.messages[0]?.actor;
+      room.participants = members.length === 1 && from && from !== "you" && !members.includes(from)
+        ? [from, ...members] : members;
+    }
+    receiveRoom({...data, drafts: []}, true);
+  }
+}
+
+async function watch() {
+  const controller = new AbortController();
+  const session = {signal: controller.signal, close: () => controller.abort(), legacy: false};
+  events = session;
+  try {
+    const health = await api(legacyRoot + "/health?include_version=1", {signal: session.signal});
+    if (health.service !== "tongxi-local-v1") throw new Error("本机服务不匹配。");
+    if (!("api_version" in health)) {
+      session.legacy = true;
+      await watchLegacy(session);
+      return;
+    }
+    if (health.api_version !== "v1") throw new Error("本机服务版本不兼容。");
+  } catch (error) {
+    if (session !== events || session.signal.aborted) return;
+    if (session.legacy && roomId && error.status === 404) {
+      window.location.hash = "";
+      return;
+    }
+    connection(false);
+    setTimeout(() => { if (session === events) watch(); }, 1200);
+    return;
+  }
+  if (session !== events) return;
+  const source = new EventSource(roomId ? apiRoot + "/rooms/" + roomId + "/events" : apiRoot + "/events");
+  events = source;
+  function receive(event) {
+    if (source === events) receiveRoom(JSON.parse(event.data), event.type === "snapshot");
+  }
+  source.addEventListener("snapshot", receive);
+  source.addEventListener("turns", receive);
+  source.addEventListener("rooms", event => {
+    if (source !== events) return;
+    roomList = JSON.parse(event.data).rooms;
+    drawHistory();
+  });
+  source.addEventListener("delta", event => {
+    if (source !== events) return;
+    const data = JSON.parse(event.data);
+    if (timeline?.running !== data.turn) return;
+    const follow = nearEnd();
+    for (const change of data.changes) {
+      const previous = timeline.previews.get(change.actor);
+      const body = change.reset ? change.body : (previous?.body || "") + change.body;
+      timeline.previews.set(change.actor, {...change, body});
+      if (liveTurn?.id === data.turn) showDraft(change);
+    }
+    if (follow) stream.scrollTop = stream.scrollHeight;
+  });
+  source.addEventListener("missing", () => {
+    if (source !== events) return;
+    source.close();
+    window.location.hash = "";
+  });
+  source.onerror = () => {
+    if (source !== events) return;
+    connection(false);
+    // Native EventSource retries a dropped stream but may close after a failed connection.
+    if (source.readyState === EventSource.CLOSED) {
+      setTimeout(() => { if (source === events) watch(); }, 1200);
+    }
+  };
 }
 
 function openRoute() {
   closeSpeakerMenu();
+  closeMentions();
   drafts.set(roomId, input.value);
-  controller?.abort();
-  controller = new AbortController();
+  events?.close();
+  timeline = null;
   const hash = window.location.hash;
   roomId = hash.match(/^#room\/([0-9a-f]{16})$/)?.[1] || "";
   guide = hash === "#clients";
@@ -405,7 +674,7 @@ function openRoute() {
   online = false;
   showError("");
   updateInput();
-  watch(controller.signal);
+  watch();
 }
 
 $("#new-room").addEventListener("click", () => {
@@ -449,8 +718,8 @@ speakerMenu.addEventListener("keydown", event => {
   const row = event.target;
   let next;
   switch (event.key) {
-    case "ArrowDown": next = row.nextElementSibling || speakerMenu.firstElementChild; break;
-    case "ArrowUp": next = row.previousElementSibling || speakerMenu.lastElementChild; break;
+    case "ArrowDown":
+    case "ArrowUp": next = adjacentOption(row, event.key); break;
     case "Home": next = speakerMenu.firstElementChild; break;
     case "End": next = speakerMenu.lastElementChild; break;
     case "Escape":
@@ -475,22 +744,72 @@ function dismissSpeakerMenu(event) {
 }
 document.addEventListener("pointerdown", dismissSpeakerMenu);
 document.addEventListener("focusin", dismissSpeakerMenu);
-window.addEventListener("resize", positionSpeakerMenu);
-window.visualViewport?.addEventListener("resize", positionSpeakerMenu);
-input.addEventListener("input", () => { updateInput(); showError(""); });
+window.addEventListener("resize", positionMenus);
+window.visualViewport?.addEventListener("resize", positionMenus);
+window.visualViewport?.addEventListener("scroll", positionMenus);
+
+// The textarea keeps focus so choosing a suggestion never dismisses the mobile keyboard.
+mentionMenu.addEventListener("mousedown", event => event.preventDefault());
+mentionMenu.addEventListener("pointermove", event => {
+  const row = event.target.closest(".mention-option");
+  if (row && event.pointerType === "mouse" && row !== mention.active) highlightMention(row);
+});
+mentionMenu.addEventListener("click", event => {
+  const row = event.target.closest(".mention-option");
+  if (row && mention) insertMention(row);
+});
+input.addEventListener("blur", closeMentions);
+input.addEventListener("click", () => {
+  if (input.selectionStart === input.value.length) updateMentions();
+});
+input.addEventListener("selectionchange", () => {
+  if (mention && (input.selectionStart !== mention.end || input.selectionEnd !== mention.end)) closeMentions();
+});
+input.addEventListener("scroll", positionMenus);
+input.addEventListener("input", event => {
+  updateInput();
+  showError("");
+  if (!event.isComposing) updateMentions();
+});
 let compositionEnd = -Infinity;
-input.addEventListener("compositionend", () => { compositionEnd = performance.now(); });
+input.addEventListener("compositionstart", closeMentions);
+input.addEventListener("compositionend", () => {
+  compositionEnd = performance.now();
+  updateMentions();
+});
 input.addEventListener("keydown", event => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229 &&
-      performance.now() - compositionEnd > 50) {
+  if (event.isComposing || event.keyCode === 229 ||
+      (event.key === "Enter" && performance.now() - compositionEnd <= 50)) return;
+  if (mention && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    const row = mention.active;
+    switch (event.key) {
+      case "ArrowDown":
+      case "ArrowUp":
+        event.preventDefault();
+        highlightMention(adjacentOption(row, event.key));
+        mention.active.scrollIntoView({block: "nearest"});
+        return;
+      case "Enter":
+      case "Tab":
+        event.preventDefault();
+        insertMention(row);
+        return;
+      case "Escape":
+        event.preventDefault();
+        closeMentions();
+        return;
+    }
+  }
+  if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
-    if (!$("#send").disabled) $("#composer").requestSubmit();
+    if (!event.repeat && !$("#send").disabled) $("#composer").requestSubmit();
   }
 });
 
 $("#composer").addEventListener("submit", async event => {
   event.preventDefault();
   if ($("#send").disabled) return;
+  closeMentions();
   const sourceRoom = roomId, message = input.value.trim();
   let pending = pendingSends.get(sourceRoom);
   if (!pending || pending.message !== message || JSON.stringify(pending.participants) !== JSON.stringify(selected)) {
@@ -500,7 +819,9 @@ $("#composer").addEventListener("submit", async event => {
   posting = true;
   showError(""); updateInput();
   try {
-    const turn = await post("/api/turns", pending);
+    const path = events.legacy ? legacyRoot + "/turns" :
+      (sourceRoom ? apiRoot + "/rooms/" + sourceRoom + "/turns" : apiRoot + "/turns");
+    const turn = await post(path, pending);
     pendingSends.delete(sourceRoom);
     if (JSON.stringify(selections.get(sourceRoom)) === JSON.stringify(pending.participants)) selections.delete(sourceRoom);
     if (roomId === sourceRoom && !guide) {
@@ -516,7 +837,8 @@ $("#transcript").addEventListener("click", async event => {
   const button = event.target.closest("button[data-turn]");
   if (!button) return;
   button.disabled = true;
-  try { await post("/api/turns/" + button.dataset.turn + "/" + button.dataset.action, {}); }
+  const root = events.legacy ? legacyRoot : apiRoot;
+  try { await post(root + "/turns/" + button.dataset.turn + "/" + button.dataset.action, {}); }
   catch (error) { showError(error.message); button.disabled = false; }
 });
 $("#guide").addEventListener("click", async event => {

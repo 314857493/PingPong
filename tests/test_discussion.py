@@ -1,18 +1,21 @@
 """Exercise routing and durability through the same API used by the browser and MCP."""
 import json
+import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import peer
 import rooms
-from discussion import MAX_FOLLOWUPS, PARALLELISM
+from discussion import MAX_FOLLOWUPS, PARALLELISM, visible_draft
 
 
 class Discussion(unittest.TestCase):
@@ -26,7 +29,8 @@ class Discussion(unittest.TestCase):
         self.hub.schedule = lambda room: None
         stack.callback(self.hub.db.close)
         stack.callback(self.hub.shutdown)
-        for name, title in (("cc", "Claude Code"), ("cursor", "Cursor"), ("dsh", "DSH")):
+        for name, title in (("agy", "agy"), ("codex", "Codex"), ("cc", "Claude Code"),
+                            ("cursor", "Cursor"), ("dsh", "DSH")):
             self.hub.registry.register(name, title, ["/bin/cat"])
         self.members = ["agy", "codex", "cc", "cursor", "dsh"]
 
@@ -164,8 +168,12 @@ class Discussion(unittest.TestCase):
         sync = threading.Barrier(PARALLELISM)
         seen = []
         def answer(inv, actor, prompt, cwd):
+            self.assertEqual(inv.timeout, 300)
+            inv.model_source = "runtime"
+            inv.model = actor + "-reply"
             log = json.loads(prompt.split("以下为讨论记录，按先后排列。\n")[1])
             if "给出结论" in prompt:
+                inv.model = "summary-model"
                 self.assertEqual(actor, "agy")
                 self.assertEqual(set(m["内容"] for m in log[1:]), set(self.members))
                 return "汇总结果"
@@ -180,6 +188,9 @@ class Discussion(unittest.TestCase):
         self.assertEqual(peer.result_view(turn)["speakers"], self.members[:PARALLELISM])
         failed = self.finish(turn, answer)
         self.assertEqual((failed["status"], failed["step"]), ("failed", PARALLELISM - 1))
+        partial = peer.result_view(failed)
+        self.assertEqual({reply["from"] for reply in partial["replies"]}, {"agy", "cc"})
+        self.assertNotIn("reply", partial)
         self.hub.change_turn(turn["id"], "retry")
         done = self.finish(turn, answer)
         self.assertEqual(done["status"], "done")
@@ -187,15 +198,24 @@ class Discussion(unittest.TestCase):
         self.assertEqual(done["participants"], self.members)
         self.assertTrue(done["summary"])
         self.assertEqual(peer.result_view(done)["reply"], "汇总结果")
+        self.assertEqual(peer.result_view(done)["model"], "summary-model")
+        stored = self.hub.room(turn["room_id"])["turns"][-1]["messages"]
+        self.assertFalse(stored[0]["model"])
+        for item in stored[1:-1]:
+            self.assertEqual(item["model"], item["actor"] + "-reply")
+        self.assertEqual(stored[-1]["model"], "summary-model")
 
     def test_interruption_ignores_late_parallel_replies_and_invalid_or_duplicate_sends(self):
         busy, release = threading.Barrier(PARALLELISM + 1), threading.Event()
         def reply(inv, actor, prompt, cwd):
             if "新问题" in prompt:
+                self.assertNotIn("未完成", prompt)
                 return "新答复"
+            inv.progress(actor + "未完成", "")
             busy.wait(3)
             release.wait(4)
             self.assertTrue(inv.cancelled)
+            inv.progress("迟到的草稿", "")
             return "迟到的回答"
         first = self.ask("请分别给建议")
         room = first["room_id"]
@@ -203,16 +223,49 @@ class Discussion(unittest.TestCase):
             worker = pool.submit(self.hub.work, room)
             try:
                 busy.wait(3)
+                previews = next(self.hub.events(room))[1]["drafts"]
+                self.assertEqual({m["actor"]: m["body"] for m in previews},
+                                 {actor: actor + "未完成" for actor in self.members[:PARALLELISM]})
                 with self.assertRaises(rooms.Problem):
                     self.ask("错误", "bad", room_id=room, participants=["missing"])
                 self.assertEqual(self.ask("请分别给建议")["status"], "running")
                 fresh = self.ask("@Codex 新问题", "new", room_id=room)
                 self.assertEqual(self.hub.turn(first["id"])["status"], "stopped")
+                self.assertFalse(next(self.hub.events(room))[1]["drafts"])
             finally:
                 release.set()
             worker.result(6)
         self.assertEqual(len(self.hub.turn(first["id"])["messages"]), 1)
         self.assertEqual(self.hub.turn(fresh["id"])["messages"][-1]["body"], "新答复")
+        self.assertFalse(self.hub.drafts)
+
+    def test_split_control_lines_are_never_streamed(self):
+        for marker in ("[[PP:ASK codex]]", "[[pp:pass]]", "[[PP:END]]"):
+            for i in range(1, len(marker) + 1):
+                self.assertEqual(visible_draft("正文\n  " + marker[:i]), "正文")
+                self.assertFalse(visible_draft(marker[:i]))
+        self.assertEqual(visible_draft("[说明](https://example.com)"), "[说明](https://example.com)")
+
+    def test_unplug_between_speakers_keeps_group_moving_and_preserves_original_roster(self):
+        members = ["agy", "codex", "cc"]
+        turn = self.ask("先讨论，最后总结", participants=members)
+        def answer(inv, actor, prompt, cwd):
+            if actor == "agy":
+                self.hub.registry.remove("codex")
+            return actor
+        result = self.finish(turn, answer)
+        self.assertEqual(result["status"], "done")
+        self.assertTrue(result["summary"])
+        self.assertEqual(result["participants"], members)
+        self.assertEqual([m["actor"] for m in result["messages"]], ["you", "agy", "cc", "agy"])
+
+    def test_offline_member_is_not_replaced_by_a_nonparticipant_in_a_poll(self):
+        turn = self.ask("请各自给建议", participants=["agy", "codex", "cc"])
+        self.hub.registry.remove("agy")
+        result = self.finish(turn, lambda inv, actor, prompt, cwd: actor)
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(set(result["actors"]), {"cc", "codex"})
+        self.assertEqual(result["participants"], ["agy", "codex", "cc"])
 
     def test_saved_old_plan_is_not_repeated_on_followup(self):
         old = self.ask("老记录", participants=self.members[:3])
@@ -224,17 +277,43 @@ class Discussion(unittest.TestCase):
         follow = self.hub.submit({"room_id": old["room_id"], "message": "继续讨论", "request_id": "next"})
         self.assertEqual(follow["actors"], self.members[:3])
 
-    def test_time_budget_is_shared_until_resume(self):
-        first = self.ask("先看看", participants=self.members[:2])
-        with patch.object(rooms.time, "monotonic", return_value=0) as clock:
-            def slow_reply(*args):
-                clock.return_value = rooms.TURN_SECONDS + 1
-                return "第一次"
-            failed = self.finish(first, slow_reply)
-        self.assertEqual((failed["step"], failed["status"]), (1, "failed"))
-        self.hub.change_turn(first["id"], "retry")
-        done = self.finish(first, lambda *args: "补充")
-        self.assertEqual([m["body"] for m in done["messages"]], ["先看看", "第一次", "补充"])
+    def test_each_speaker_followup_and_summary_get_a_full_timeout(self):
+        members = ["dsh", "agy", "codex", "cc", "cursor"]
+        turn = self.ask("请讨论并最后总结", participants=members)
+        calls = []
+        durations = iter([15, 46, 88, 34, 150, 60, 90])
+        with patch.object(time, "monotonic", return_value=0) as clock:
+            def reply(inv, actor, prompt, cwd):
+                self.assertEqual(inv.timeout, 300)
+                calls.append(actor)
+                clock.return_value += next(durations)
+                return "请澄清。\n[[PP:ASK codex]]" if actor == "cursor" else "已答复"
+            done = self.finish(turn, reply)
+        self.assertEqual(calls, members + ["codex", "dsh"])
+        self.assertEqual(done["status"], "done")
+        self.assertTrue(done["summary"])
+
+    def test_timeout_cleans_up_child_processes_and_resumes_only_unfinished_work(self):
+        # The launcher exits while its child still holds stdout and stderr.
+        self.hub.registry.register("slow", "慢助手", ["/bin/sh", "-c", "sleep 3 &"])
+        self.hub.registry.register("fast", "快助手", ["/bin/echo", "第一条"])
+        turn = self.ask("请各自给意见", participants=["slow", "fast"])
+        with patch.object(self.hub.scheduler, "invocation", partial(rooms.Invocation, timeout=0.3)), \
+                patch.object(os, "killpg", wraps=os.killpg) as kill_group:
+            self.hub.work(turn["room_id"])
+            kill_group.assert_called_once()
+        failed = self.hub.turn(turn["id"])
+        self.assertEqual((failed["status"], failed["step"]), ("failed", 1))
+        self.assertIn("慢助手", failed["error"])
+        self.assertIn("0.3 秒", failed["error"])
+        self.assertFalse(self.hub.scheduler.batches)
+        self.hub.change_turn(turn["id"], "retry")
+        def retry(inv, actor, prompt, cwd):
+            self.assertEqual((actor, inv.timeout), ("slow", 300))
+            return "补充"
+        done = self.finish(turn, retry)
+        self.assertEqual(done["status"], "done")
+        self.assertEqual([m["body"] for m in done["messages"][1:]], ["第一条", "补充"])
 
 
 if __name__ == "__main__":

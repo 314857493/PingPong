@@ -19,10 +19,22 @@ DATA = Path(os.environ.get("TONGXI_DATA_DIR", BASE / ".local")).resolve()
 PORT = int(os.environ.get("TONGXI_PORT", "43117"))
 URL = f"http://127.0.0.1:{PORT}"
 SERVICE = "tongxi-local-v1"
+LEGACY_API = "/api"
+API = LEGACY_API + "/v1"
 
 
 class LocalError(Exception):
     pass
+
+
+class ServiceError(LocalError):
+    """The service answered the request with an explicit HTTP error."""
+
+    def __init__(self, status, message, code=None, request_id=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.request_id = request_id
 
 
 class WaitHandle:
@@ -76,7 +88,10 @@ def request(method, path, payload=None, timeout=35, watch=None):
         response = conn.getresponse()
         value = json.loads(response.read())
         if response.status >= 400:
-            raise LocalError(value.get("error", f"HTTP {response.status}"))
+            error = value.get("error", f"HTTP {response.status}")
+            if isinstance(error, dict):
+                raise ServiceError(response.status, error["message"], error["code"], value.get("request_id"))
+            raise ServiceError(response.status, error)
         return value
     finally:
         if watch is not None:
@@ -84,20 +99,31 @@ def request(method, path, payload=None, timeout=35, watch=None):
         conn.close()
 
 
-def ready():
+def server_api():
+    """Older daemons ignore include_version. Never probe by replaying a write."""
     try:
-        if request("GET", "/api/health", timeout=1).get("service") != SERVICE:
+        health = request("GET", LEGACY_API + "/health?include_version=1", timeout=1)
+        if not isinstance(health, dict) or health.get("service") != SERVICE:
             raise LocalError(f"端口 {PORT} 正由另一个服务使用。")
-        return True
+        if "api_version" not in health:
+            return LEGACY_API
+        if health["api_version"] != "v1":
+            raise LocalError(f"{APP_NAME} 返回的接口版本不兼容。")
+        return API
     except (ConnectionRefusedError, ConnectionResetError):
-        return False
+        return None
     except (ValueError, http.client.HTTPException) as exc:
         raise LocalError(f"端口 {PORT} 没有返回 {APP_NAME} 的服务信息。") from exc
 
 
+def ready():
+    return server_api() is not None
+
+
 def ensure_server():
-    if ready():
-        return
+    root = server_api()
+    if root:
+        return root
     log_path = private_dir() / "service.log"
     with log_path.open("ab") as log:
         proc = subprocess.Popen(
@@ -105,8 +131,9 @@ def ensure_server():
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
         )
     for _ in range(60):
-        if ready():
-            return
+        root = server_api()
+        if root:
+            return root
         if proc.poll() is not None:
             break
         time.sleep(0.1)
