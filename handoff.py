@@ -17,6 +17,7 @@ from errors import Problem
 MAX_BYTES = 1024 * 1024
 MAX_INPUT_BYTES = 8 * MAX_BYTES
 MAX_FILES = 64
+FILE_FIELDS = frozenset(("files", "add_files", "steps", "output"))
 START, END = "[[PP:FILE]]", "[[PP:END_FILE]]"
 _BOUNDARY = re.compile(rf"^({re.escape(START)}|{re.escape(END)})\r?$", re.MULTILINE)
 
@@ -128,9 +129,12 @@ def capture_files(items, workspace, web=False):
         if set(item) == {"id"} and type(item["id"]) is int and 0 < item["id"] < 2**63:
             captured.append(item["id"])
             continue
-        if set(item) not in ({"path"}, {"path", "content"}):
+        if set(item) not in ({"path"}, {"path", "content"}, {"path", "content", "parent_id"}):
             raise Problem("文件参数应为 path、path 和 content 或已有版本的 id。")
         name = file_path(item["path"])
+        parent = item.get("parent_id")
+        if "parent_id" in item and not (type(parent) is int and 0 < parent < 2**63):
+            raise Problem("请指定有效的原文件版本。", 400, "invalid_parent")
         if "content" in item:
             if not isinstance(item["content"], str):
                 raise Problem("文件内容应为 UTF-8 文本。")
@@ -142,7 +146,7 @@ def capture_files(items, workspace, web=False):
                 data = read_regular(workspace, name)
             except OSError as exc:
                 raise Problem(f"无法读取项目文件 {name}，请检查路径和文件类型。", 400, "invalid_file") from exc
-        captured.append(Document(name, data))
+        captured.append(Document(name, data, parent))
         size += len(data)
         if size > MAX_INPUT_BYTES:
             raise Problem("本次提供的文件合计超过 8 MiB。", 413, "file_too_large")
@@ -239,6 +243,7 @@ class FileJob:
             info.append(f"如需要查阅其他上下文，原项目只读，路径为 {project}。")
         if self.inputs:
             info.append("输入文件：" + json.dumps([m["path"] for m in self.inputs], ensure_ascii=False))
+            info.append("若指出具体问题，用相对路径和行号定位，例如 src/orders.py:6。")
         if self.task:
             info.append("你只负责当前步骤：" + self.task)
         if self.output:

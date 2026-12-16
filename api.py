@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from errors import Problem
+from handoff import FILE_FIELDS
 from local import API, SERVICE
 
 
@@ -12,7 +13,6 @@ PAGE_SIZE = 30
 ROOM = re.compile(r"/rooms/([0-9a-f]{16})(?:/(turns|messages|events))?")
 FILES = re.compile(r"/rooms/([0-9a-f]{16})/files(?:/([0-9]+))?")
 TURN = re.compile(r"/turns/([0-9]+)(?:/(stop|retry))?")
-FILE_FIELDS = {"steps", "output", "files"}
 TURN_FIELDS = {"message", "actor", "request_id", "room_id", "first", "target", "participants", "note", "workspace"} | FILE_FIELDS
 
 

@@ -15,6 +15,13 @@ def now():
     return time.time_ns() // 1_000_000
 
 
+def message_view(row):
+    data = {k: row[k] for k in ("id", "actor", "body", "created", "model", "model_source")}
+    if row["input_file_ids"]:
+        data["input_file_ids"] = json.loads(row["input_file_ids"])
+    return data
+
+
 class RoomRepository:
     def __init__(self, path):
         self.runs = Path(path).parent / "runs"
@@ -42,7 +49,7 @@ class RoomRepository:
             CREATE TABLE IF NOT EXISTS messages(
                 id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
                 actor TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL,
-                model TEXT NOT NULL DEFAULT '', model_source TEXT NOT NULL DEFAULT ''
+                model TEXT NOT NULL DEFAULT '', model_source TEXT NOT NULL DEFAULT '', input_file_ids TEXT
             );
             CREATE INDEX IF NOT EXISTS turn_messages ON messages(turn_id, id);
         """)
@@ -61,6 +68,8 @@ class RoomRepository:
             for column in ("model", "model_source"):
                 if column not in message_columns:
                     self.db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            if "input_file_ids" not in message_columns:
+                self.db.execute("ALTER TABLE messages ADD COLUMN input_file_ids TEXT")
             self.db.execute("UPDATE turns SET status='failed', error=? WHERE status='running'",
                             ("本地服务在答复途中退出。可以从这一位继续。",))
 
@@ -80,8 +89,8 @@ class RoomRepository:
         return row
 
     def messages(self, turn_id):
-        messages = [dict(row) for row in self.db.execute(
-            "SELECT id, actor, body, created, model, model_source FROM messages WHERE turn_id=? ORDER BY id", (turn_id,))]
+        messages = [message_view(row) for row in self.db.execute(
+            "SELECT * FROM messages WHERE turn_id=? ORDER BY id", (turn_id,))]
         self.files.annotate(messages)
         return messages
 
@@ -154,7 +163,7 @@ class RoomRepository:
             else:
                 where, params = "t.id IN (" + ",".join("?" for _ in ids) + ")", ids
             for row in self.db.execute(f"""
-                SELECT m.turn_id, m.id, m.actor, m.body, m.created, m.model, m.model_source,
+                SELECT m.turn_id, m.id, m.actor, m.body, m.created, m.model, m.model_source, m.input_file_ids,
                        f.id AS file_id, f.room_id, f.path, f.version, f.parent_id, f.sha256, f.size,
                        f.message_id, author.actor AS author, author.turn_id AS source_turn, author.created AS published
                 FROM turns t JOIN messages m ON m.turn_id=t.id
@@ -165,7 +174,7 @@ class RoomRepository:
             """, (room_id, *params)):
                 group = messages[row["turn_id"]]
                 if not group or group[-1]["id"] != row["id"]:
-                    group.append({k: row[k] for k in ("id", "actor", "body", "created", "model", "model_source")})
+                    group.append(message_view(row))
                 if row["file_id"] is not None:
                     item = {k: row[k] for k in ("room_id", "path", "version", "parent_id", "sha256", "size", "message_id")}
                     item.update(id=row["file_id"], actor=row["author"], turn_id=row["source_turn"], created=row["published"])
@@ -193,7 +202,7 @@ class RoomRepository:
             ORDER BY t.id DESC, m.id DESC LIMIT ?
         """, (room_id, end_turn, end_turn, end_message, limit + 1)).fetchall()
         cursor = rows[limit - 1]["id"] if len(rows) > limit else None
-        messages = [dict(row) for row in reversed(rows[:limit])]
+        messages = [dict(message_view(row), turn_id=row["turn_id"]) for row in reversed(rows[:limit])]
         self.files.annotate(messages)
         return messages, cursor
 
@@ -236,7 +245,8 @@ class RoomRepository:
                             (token, room_id, workspace))
         return self.room_row(room_id)
 
-    def submit(self, room_id, workspace, token, actor, text, plan, schedule, interrupt, request_hash, files=None):
+    def submit(self, room_id, workspace, token, actor, text, plan, schedule, interrupt, request_hash, files=None,
+               merge=False):
         interrupted = []
         created = now()
         with self.db:
@@ -257,8 +267,8 @@ class RoomRepository:
             message_id = self.db.execute("INSERT INTO messages(turn_id,actor,body,created) VALUES(?,?,?,?)",
                                          (turn_id, actor, text, created)).lastrowid
             if files is not None:
-                self.files.select(room_id, turn_id, message_id, files)
-            if schedule.steps or schedule.output:
+                self.files.select(room_id, turn_id, message_id, files, merge)
+            if merge or schedule.steps or schedule.output:
                 # A conflicting plan must roll back the whole submission, including
                 # any stops. Recheck at launch after queued predecessors finish.
                 self.files.inputs(room_id, turn_id, schedule)
@@ -288,12 +298,15 @@ class RoomRepository:
                 WHERE id=?
             """, (schedule.dump(), turn_id))
 
-    def finish_speaker(self, room_id, turn_id, actor, body, model, model_source, step, status, schedule, error, delivery=None):
+    def finish_speaker(self, room_id, turn_id, actor, body, model, model_source, step, status, schedule, error,
+                       delivery=None, input_file_ids=()):
         with self.db:
             if body:
                 message_id = self.db.execute("""
-                    INSERT INTO messages(turn_id,actor,body,created,model,model_source) VALUES(?,?,?,?,?,?)
-                """, (turn_id, actor, body, now(), model, model_source)).lastrowid
+                    INSERT INTO messages(turn_id,actor,body,created,model,model_source,input_file_ids)
+                    VALUES(?,?,?,?,?,?,?)
+                """, (turn_id, actor, body, now(), model, model_source,
+                      json.dumps(input_file_ids) if input_file_ids else None)).lastrowid
                 if delivery:
                     self.files.attach(room_id, message_id, [delivery])
             self.db.execute("UPDATE turns SET step=?,status=?,schedule=?,error=? WHERE id=?",

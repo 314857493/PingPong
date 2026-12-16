@@ -131,6 +131,7 @@ class Scheduler:
         output = spec.get("output", batch.schedule.output)
         handoff = None
         if files or output:
+            invocation.input_file_ids = [meta["id"] for meta in files]
             handoff = FileJob(room_id, batch.turn_id, actor, spec.get("task", ""), output,
                               stage == "poll", files)
         invocation.progress = partial(self.bus.progress, batch.turn_id, actor, invocation)
@@ -164,7 +165,7 @@ class Scheduler:
                 status = "done" if step == len(schedule.actors) else "queued"
             self.repo.finish_speaker(room_id, batch.turn_id, actor, body, invocation.model,
                                      invocation.model_source, step, status, schedule, " ".join(errors.values()),
-                                     invocation.delivery)
+                                     invocation.delivery, invocation.input_file_ids)
             batch.step, batch.schedule, batch.errors = step, schedule, errors
             self.bus.publish(room_id, batch.turn_id)
         del batch.active[actor]

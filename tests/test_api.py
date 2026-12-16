@@ -38,7 +38,7 @@ class LocalAPI(unittest.TestCase):
         self.hub.registry.register("review", "评审", ["/bin/echo", "已答"])
         stack.callback(self.hub.db.close)
         stack.callback(self.hub.shutdown)
-        httpd = stack.enter_context(server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler))
+        httpd = stack.enter_context(server.DiscussionServer(("127.0.0.1", 0), server.Handler))
         httpd.rooms = self.hub
         self.port = httpd.server_port
         for module in (server, local):
@@ -101,6 +101,68 @@ class LocalAPI(unittest.TestCase):
         self.assertEqual(messages[-1]["files"], result["files"][-1:])
         self.assertNotIn("原内容", json.dumps(next(self.hub.events(first["room_id"], limit=30)), ensure_ascii=False))
         self.assertEqual(self.call("/api/v1/rooms/" + first["room_id"] + "/files")["files"], result["files"][::-1])
+
+    def test_web_edit_is_a_revision_and_keeps_other_files_and_the_running_turn(self):
+        headers = {"Origin": f"http://127.0.0.1:{self.port}"}
+        initial = self.call("/api/v1/turns", {
+            "message": "评审", "request_id": "start", "target": "review",
+            "files": [{"path": "app.py", "content": "v1"}, {"path": "README.md", "content": "notes"}]
+        }, 202, **headers)
+        room = initial["room_id"]
+        base = "/api/v1/rooms/" + room
+        code, notes = initial["messages"][0]["files"]
+        edit = {"request_id": "edit", "message": "保存了新版本。", "note": True,
+                "add_files": [{"path": "app.py", "content": "v2", "parent_id": code["id"]}]}
+        saved = self.call(base + "/turns", edit, **headers)
+        self.assertEqual(saved, self.call(base + "/turns", edit, **headers))
+        revised = saved["messages"][0]["files"][0]
+        self.assertEqual((revised["parent_id"], revised["version"], revised["actor"]), (code["id"], 2, "you"))
+        self.assertEqual(self.hub.turn(initial["id"])["status"], "queued")
+        self.assertEqual(self.call(base + "/files/" + str(code["id"]))["content"], "v1")
+        self.assertEqual(self.call(base + "/files/" + str(revised["id"]))["content"], "v2")
+        self.hub.work(room)
+        first_inputs = self.hub.turn(initial["id"])["messages"][-1]["input_file_ids"]
+        self.assertCountEqual(first_inputs, [code["id"], notes["id"]])
+        self.call(base + "/turns", {"request_id": "again", "target": "review", "message": "再次复核"}, 202, **headers)
+        self.hub.work(room)
+        expected = [notes["id"], revised["id"]]
+        self.assertCountEqual(self.call(base)["turns"][-1]["messages"][-1]["input_file_ids"], expected)
+        self.assertCountEqual(self.call(base + "/messages")["messages"][-1]["input_file_ids"], expected)
+        snapshot = next(self.hub.events(room, limit=30))[1]
+        self.assertCountEqual(snapshot["room"]["turns"][-1]["messages"][-1]["input_file_ids"], expected)
+        self.call(base + "/turns", {**edit, "add_files": [{"id": notes["id"]}]}, 409, **headers)
+
+    def test_edits_validate_room_path_and_combined_selection_atomically(self):
+        headers = {"Origin": f"http://127.0.0.1:{self.port}"}
+        args = {"message": "分享", "note": True, "add_files": [{"path": "src", "content": "old"}]}
+        first, second = [self.call("/api/v1/turns", dict(args, request_id=k), **headers) for k in ("a", "b")]
+        base = "/api/v1/rooms/" + first["room_id"]
+        original = first["messages"][0]["files"][0]
+        other = second["messages"][0]["files"][0]
+        for patch_data, status in [
+            ({"files": []}, 400),
+            ({"add_files": [{"path": "other", "content": "x", "parent_id": original["id"]}]}, 400),
+            ({"add_files": [{"path": "src", "content": "x", "parent_id": other["id"]}]}, 404),
+            ({"add_files": [{"path": "src", "content": "x", "parent_id": True}]}, 400),
+            ({"add_files": [{"path": "src/file", "content": "x"}]}, 400),
+            ({"workspace": str(rooms.DATA), "add_files": [{"path": "rooms.sqlite3"}]}, 400),
+        ]:
+            self.call(base + "/turns", {**args, "request_id": "edit", **patch_data}, status, **headers)
+        self.assertEqual(self.call(base + "/files")["files"], [original])
+        self.assertEqual(len(self.call(base)["turns"]), 1)
+
+    def test_web_body_budget_is_reserved_for_utf8_files_only(self):
+        text = "文档正文\r\n" * 35000
+        payload = {"request_id": "t", "message": "分享", "note": True}
+        path = "/api/v1/turns"
+        self.call(path, {**payload, "files": [{"path": "too_big", "content": "x" * 1048577}]}, 413)
+        self.call(path, {**payload, "message": "x" * 300000, "files": [{"path": "small", "content": "a"}]}, 413)
+        result = self.call(path, {**payload, "files": [{"path": "large.txt", "content": text}]},
+                           Origin=f"http://127.0.0.1:{self.port}")
+        file = result["messages"][0]["files"][0]
+        self.assertEqual(file["size"], len(text.encode()))
+        self.assertNotIn("content", file)
+        self.assertEqual(self.hub.read_room_file(result["room_id"], file["id"])["content"], text)
 
     def test_cli_file_delivery_and_reads(self):
         self.hub.schedule = self.hub.scheduler.schedule

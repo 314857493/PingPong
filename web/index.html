@@ -7,6 +7,9 @@
   <title>多 Agent 讨论室 · PingPong</title>
   <link rel="icon" href="/mark.svg">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/review.css">
+  <script src="/diff.js" defer></script>
+  <script src="/review.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -23,6 +26,15 @@
     <symbol id="i-retry" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 .7 7M4 5v5h5"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V3H3v13h5"/></symbol>
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3z"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="M7 7l-5 5 5 5m10-10 5 5-5 5m-3-14-4 18"/></symbol>
+    <symbol id="i-doc" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v5h5M9 12h6m-6 4h4"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 16L16 4l4 4L8 20H4v-4ZM13 7l4 4"/></symbol>
+    <symbol id="i-out" viewBox="0 0 24 24"><path d="M7 17 18 6M7 6h11v11"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><path d="M19 11 11 19a5 5 0 1 1-7-7l9-9a4 4 0 0 1 5.6 5.6l-9.2 9.2a2.2 2.2 0 0 1-3.1-3.1L15 6"/></symbol>
+    <symbol id="i-quote" viewBox="0 0 24 24"><path d="M5 12h5V5H3v7c0 3 0 5 4 7m9-7h5V5h-7v7c0 3 0 5 4 7"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
   </svg>
   <div class="app">
@@ -39,8 +51,10 @@
     <main class="workspace" data-empty="true">
       <header class="topbar">
         <button class="icon-button mobile-menu" id="mobile-menu" aria-label="展开讨论导航" aria-controls="sidebar" aria-expanded="false"><svg class="ico"><use href="#i-menu"/></svg></button>
+        <div class="review-brand" hidden><img src="/mark.svg" alt="" width="31" height="31">PingPong<svg class="ico"><use href="#i-next"/></svg></div>
         <div class="bar-title"><svg class="ico"><use href="#i-msg"/></svg><span id="location">讨论室</span></div>
         <span id="connection" role="status"><i></i><span>正在连接</span></span>
+        <button id="toggle" aria-controls="files" aria-expanded="false" hidden><svg class="ico"><use href="#i-folder"/></svg>文件<span id="total"></span></button>
       </header>
       <div class="chat" id="chat">
         <div class="stream" id="stream" tabindex="-1">
@@ -53,11 +67,13 @@
         <div class="composer-wrap">
           <fieldset class="roster"><legend class="sr-only">本轮参与者</legend><div id="participants"></div></fieldset>
           <form id="composer" class="composer">
+            <div id="refs" class="refs"></div>
             <label class="sr-only" for="message">讨论内容</label>
             <textarea id="message" rows="2" maxlength="32000" placeholder="输入你想讨论的问题…" enterkeyhint="send"
                       aria-autocomplete="list" aria-haspopup="listbox" aria-controls="mention-menu"></textarea>
             <div id="mention-menu" class="mention-menu" role="listbox" aria-label="点名参与者" hidden></div>
             <div class="composer-tools">
+              <button type="button" id="attach" class="icon-button" title="添加文件" aria-label="添加文件" hidden><svg class="ico"><use href="#i-clip"/></svg></button>
               <div class="first-speaker">
                 <button type="button" id="first" aria-haspopup="menu" aria-controls="speaker-menu" aria-expanded="false" disabled>请选择参与者</button>
                 <div id="speaker-menu" class="speaker-menu" role="menu" aria-label="先发言的 Agent" hidden></div>
@@ -65,9 +81,31 @@
               <button id="send" class="send" type="submit" disabled title="Enter 发送，Shift+Enter 换行"><span>发送</span><svg class="ico"><use href="#i-arr"/></svg></button>
             </div>
           </form>
+          <input id="upload" type="file" multiple hidden>
           <p class="inline-error" id="form-error" role="alert" hidden></p>
         </div>
       </div>
+      <aside id="files" hidden aria-label="房间文件">
+        <div class="shelf">
+          <div class="row"><h2 tabindex="-1">房间文件</h2>
+            <button id="add" class="icon-button" title="添加文件" aria-label="添加房间文件"><svg class="ico"><use href="#i-plus"/></svg></button>
+            <button id="dismiss" class="icon-button" aria-label="收起房间文件" title="收起房间文件"><svg class="ico"><use href="#i-x"/></svg></button>
+          </div>
+          <div id="listing"></div>
+        </div>
+        <div id="file-empty" hidden><button id="pick-files" type="button"><svg class="ico"><use href="#i-clip"/></svg>选择文件或拖到这里</button></div>
+        <div class="viewer" hidden>
+          <div class="filename"><strong id="filepath"></strong><span id="version"></span></div>
+          <div class="tools modes"><div id="tabs" role="group" aria-label="查看方式"></div>
+            <button id="edit" class="icon-button" aria-label="编辑副本" title="编辑副本"><svg class="ico"><use href="#i-edit"/></svg></button>
+            <button id="download" class="icon-button" aria-label="下载此版本" title="下载此版本"><svg class="ico"><use href="#i-download"/></svg></button>
+            <button id="cite" title="在讨论中引用"><svg class="ico"><use href="#i-quote"/></svg>引用</button>
+          </div>
+          <div id="contents" tabindex="0" aria-label="文件预览"></div>
+          <textarea id="editor" wrap="off" autocapitalize="off" autocomplete="off" aria-label="编辑文件" spellcheck="false" hidden></textarea>
+          <div class="foot" id="foot"></div>
+        </div>
+      </aside>
       <section class="client-guide" id="guide" hidden>
         <div class="guide-inner">
           <h1>从客户端发起</h1>
@@ -80,5 +118,7 @@
       <span class="sr-only" role="status" id="announcement"></span>
     </main>
   </div>
+  <div id="drop" hidden>松开即可添加到当前讨论</div>
+  <div id="notify" role="status"></div>
 </body>
 </html>

@@ -260,7 +260,10 @@ function post(path, data) {
 }
 
 function updateInput() {
-  $("#send").disabled = posting || !online || !selected.length || !input.value.trim();
+  const writing = Boolean(input.value.trim());
+  const sharing = !writing && review?.hasFiles();
+  $("#send").disabled = posting || !online || review?.reading() || (!sharing && (!selected.length || !writing));
+  $("#send span").textContent = sharing ? "分享" : "发送";
   input.style.height = "auto";
   if (input.scrollHeight) input.style.height = Math.min(180, Math.max(50, input.scrollHeight)) + "px";
 }
@@ -362,7 +365,7 @@ function markdown(text) {
   return result;
 }
 
-function messageNode(message, conclusion, streaming = false) {
+function messageNode(message, conclusion, streaming = false, turn = null) {
   const article = element("article", streaming ? "message streaming" : "message");
   article.dataset.actor = message.actor;
   const column = element("div");
@@ -382,6 +385,7 @@ function messageNode(message, conclusion, streaming = false) {
   header.append(when);
   if (conclusion) header.append(element("span", "conclusion", "讨论总结"));
   column.append(header, streaming ? element("div", "message-body", message.body) : markdown(message.body));
+  if (!streaming) review?.decorate(column, message, turn);
   article.append(avatar(message.actor), column);
   return article;
 }
@@ -447,7 +451,7 @@ function drawRoom(room, previews = []) {
   $(".workspace").dataset.empty = String(!room);
   $("#location").textContent = guide ? "客户端" : (room?.title || "讨论室");
   document.title = (room?.title || (guide ? "客户端" : "多 Agent 讨论室")) + " · " + appName;
-  input.placeholder = room ? "继续讨论，或补充你的想法…" : "输入你想讨论的问题…";
+  input.placeholder = room ? (review?.enabled() ? "继续讨论，或拖入文件…" : "继续讨论，或补充你的想法…") : "输入你想讨论的问题…";
   if (room?.workspace) {
     const project = element("p", "project-line");
     project.append(icon("folder"), room.workspace);
@@ -476,7 +480,7 @@ function drawRoom(room, previews = []) {
       const conclusion = turn.summary && m === turn.messages[turn.messages.length - 1];
       let node = timeline.nodes.get(m.id);
       if (!node) {
-        node = messageNode(m, conclusion);
+        node = messageNode(m, conclusion, false, turn);
         node.dataset.message = m.id;
         timeline.nodes.set(m.id, node);
       }
@@ -493,11 +497,12 @@ function drawRoom(room, previews = []) {
 }
 
 function setDrawer(open) {
-  const active = Boolean(open && narrow.matches);
+  const collapsible = narrow.matches || !$("#files").hidden;
+  const active = Boolean(open && collapsible);
   document.body.classList.toggle("nav-open", active);
   $("#mobile-menu").setAttribute("aria-expanded", String(active));
   $(".scrim").hidden = !active;
-  $("#sidebar").inert = narrow.matches && !active;
+  $("#sidebar").inert = collapsible && !active;
   $(".workspace").inert = active;
   if (active) $("#new-room").focus();
 }
@@ -558,7 +563,10 @@ function receiveRoom(data, snapshot) {
   roomList = data.rooms;
   syncAgents(data.agents, data.room);
   drawHistory();
-  if (!data.room) return drawRoom(null);
+  if (!data.room) {
+    review?.sync(null, snapshot, !events.legacy && !guide);
+    return drawRoom(null);
+  }
   if (snapshot) {
     timeline = {turns: new Map(), nodes: new Map(), before: data.room.next_before, restore: readingPosition()};
   }
@@ -569,6 +577,7 @@ function receiveRoom(data, snapshot) {
   timeline.previews = new Map(data.drafts.map(m => [m.actor, m]));
   if (data.active_turn) timeline.turns.set(data.active_turn.id, data.active_turn);
   for (const turn of data.room.turns) timeline.turns.set(turn.id, turn);
+  review?.sync(data.room, snapshot, !events.legacy && !guide);
   renderTimeline();
 }
 
@@ -664,6 +673,7 @@ function openRoute() {
   const hash = window.location.hash;
   roomId = hash.match(/^#room\/([0-9a-f]{16})$/)?.[1] || "";
   guide = hash === "#clients";
+  review?.enter(roomId);
   $("#guide").hidden = !guide;
   $("#chat").hidden = guide;
   setDrawer(false);
@@ -688,6 +698,7 @@ $("#sidebar").addEventListener("click", event => { if (event.target.closest("a")
 narrow.addEventListener("change", () => setDrawer(false));
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && document.body.classList.contains("nav-open")) {
+    event.preventDefault();
     setDrawer(false); $("#mobile-menu").focus();
   }
 });
@@ -811,9 +822,22 @@ $("#composer").addEventListener("submit", async event => {
   if ($("#send").disabled) return;
   closeMentions();
   const sourceRoom = roomId, message = input.value.trim();
+  const attachments = review ? review.attachments() : [];
+  if (!attachments) return;
+  const payload = {room_id: sourceRoom, message, participants: [...selected]};
+  if (attachments.length) {
+    const items = attachments.map(review.serialize);
+    if (message) payload.files = items;
+    else {
+      delete payload.participants;
+      payload.note = true;
+      payload.message = attachments.length === 1 ? "分享了 " + attachments[0].path : "分享了 " + attachments.length + " 个文件";
+      payload.add_files = items;
+    }
+  }
   let pending = pendingSends.get(sourceRoom);
-  if (!pending || pending.message !== message || JSON.stringify(pending.participants) !== JSON.stringify(selected)) {
-    pending = {room_id: sourceRoom, message, participants: [...selected], request_id: crypto.randomUUID()};
+  if (!pending || JSON.stringify(pending.payload) !== JSON.stringify(payload)) {
+    pending = {payload, request_id: crypto.randomUUID()};
     pendingSends.set(sourceRoom, pending);
   }
   posting = true;
@@ -821,15 +845,16 @@ $("#composer").addEventListener("submit", async event => {
   try {
     const path = events.legacy ? legacyRoot + "/turns" :
       (sourceRoom ? apiRoot + "/rooms/" + sourceRoom + "/turns" : apiRoot + "/turns");
-    const turn = await post(path, pending);
+    const turn = await post(path, {...pending.payload, request_id: pending.request_id});
     pendingSends.delete(sourceRoom);
-    if (JSON.stringify(selections.get(sourceRoom)) === JSON.stringify(pending.participants)) selections.delete(sourceRoom);
+    review?.sent(sourceRoom, turn, attachments);
+    if (pending.payload.participants && JSON.stringify(selections.get(sourceRoom)) === JSON.stringify(pending.payload.participants)) selections.delete(sourceRoom);
     if (roomId === sourceRoom && !guide) {
       if (input.value.trim() === message) input.value = "";
       if (!sourceRoom) window.location.hash = "room/" + turn.room_id;
       else stream.scrollTop = stream.scrollHeight;
     } else if (drafts.get(sourceRoom)?.trim() === message) drafts.delete(sourceRoom);
-  } catch (error) { showError(error.message); }
+  } catch (error) { if (sourceRoom === roomId) showError(error.message); }
   finally { posting = false; updateInput(); }
 });
 
@@ -849,5 +874,6 @@ $("#guide").addEventListener("click", async event => {
     $("#copy-status").textContent = "邀请示例已复制";
   } catch { $("#copy-status").textContent = "选中示例文字即可复制。"; }
 });
+const review = typeof createRoomFiles === "function" ? createRoomFiles() : null;
 window.addEventListener("hashchange", openRoute);
 openRoute();

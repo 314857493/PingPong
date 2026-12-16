@@ -13,16 +13,25 @@ from urllib.parse import parse_qs, urlsplit
 
 from adapters import ADAPTERS
 from api import Subscription, dispatch
+from handoff import MAX_INPUT_BYTES
 from local import API, APP_NAME, BASE, PORT, URL
 from rooms import Problem, Rooms
 
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+          "/review.js": ("review.js", "text/javascript"), "/diff.js": ("diff.js", "text/javascript"),
+          "/review.css": ("review.css", "text/css"),
           "/style.css": ("style.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml")}
 for adapter in ADAPTERS.values():
     if adapter.icon:
         kind = "image/svg+xml" if adapter.icon.endswith(".svg") else "image/png"
         ASSETS["/icons/" + adapter.icon] = ("icons/" + adapter.icon, kind)
+
+
+class DiscussionServer(ThreadingHTTPServer):
+    # Browsers can open six parallel asset connections on a fresh navigation.
+    # The default backlog of five drops requests during reloads on macOS.
+    request_queue_size = 32
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -59,15 +68,27 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Sec-Fetch-Site") == "cross-site" and self.command == "POST":
             raise Problem(f"发言请求必须来自本机的 {APP_NAME} 页面。", 403)
 
-    def payload(self):
+    def payload(self, path):
         if self.headers.get_content_type() != "application/json":
             raise Problem("此接口接受 JSON 请求。", 415)
         size = int(self.headers.get("Content-Length", "0"))
-        if not 0 < size <= 256_000:
+        # JSON escaping can use six bytes for one control character. Only file
+        # contents on v1 turn submissions have a separate decoded byte budget.
+        limit = 256_000
+        with_files = self.versioned and path.endswith("/turns")
+        if not 0 < size <= limit + (6 * MAX_INPUT_BYTES if with_files else 0):
             raise Problem("请求为空或超出大小限制。", 413)
         data = json.loads(self.rfile.read(size))
         if not isinstance(data, dict):
             raise Problem("请求应为 JSON 对象。")
+        if size > limit:
+            envelope = dict(data)
+            for key in ("files", "add_files"):
+                if isinstance(data.get(key), list):
+                    envelope[key] = [{k: v for k, v in item.items() if k != "content"}
+                                     if isinstance(item, dict) else item for item in data[key]]
+            if envelope == data or len(json.dumps(envelope, ensure_ascii=False).encode()) > limit:
+                raise Problem("请求中的非文件内容过大。", 413)
         return data
 
     def stream(self, subscription):
@@ -107,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
         data = {}
         if self.command == "POST":
             if not self.versioned or self.headers.get("Content-Length", "0") != "0":
-                data = self.payload()
+                data = self.payload(path)
             token = data.get("request_id")
             if isinstance(token, str) and token.strip() and len(token) <= 100:
                 self.request_id = token
@@ -144,7 +165,7 @@ class Handler(BaseHTTPRequestHandler):
 def serve():
     os.umask(0o077)
     # Bind first. A racing launcher must never recover or modify a live instance's queue.
-    with ThreadingHTTPServer(("127.0.0.1", PORT), Handler) as server:
+    with DiscussionServer(("127.0.0.1", PORT), Handler) as server:
         server.rooms = Rooms()
         def stop(_signum, _frame):
             threading.Thread(target=server.shutdown, daemon=True).start()

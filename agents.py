@@ -149,6 +149,7 @@ class Invocation:
         self.model = ""
         self.model_source = ""
         self.delivery = None
+        self.input_file_ids = []
         self.allow_file_only = False
         self.progress = lambda body, model: None
 

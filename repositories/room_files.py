@@ -71,9 +71,14 @@ class RoomFiles:
                 item = dict(row)
                 by_id[item.pop("attachment")].setdefault("files", []).append(item)
 
-    def select(self, room_id, turn_id, message_id, items):
-        """An explicit input list, including [], starts a new selection for this room."""
-        self.db.execute("INSERT INTO file_selections VALUES(?,?)", (room_id, turn_id))
+    def select(self, room_id, turn_id, message_id, items, merge=False):
+        """A selection, including [], resets the scope. Editing a copy keeps the other documents."""
+        for item in items:
+            if isinstance(item, Document) and item.parent_id is not None:
+                if self.metadata(room_id, item.parent_id)["path"] != item.path:
+                    raise Problem("原文件版本与当前路径不一致。", 400, "invalid_parent")
+        if not merge:
+            self.db.execute("INSERT INTO file_selections VALUES(?,?)", (room_id, turn_id))
         self.attach(room_id, message_id, items)
 
     def attach(self, room_id, message_id, items):
