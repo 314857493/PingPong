@@ -15,7 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import peer
 import rooms
-from discussion import MAX_FOLLOWUPS, PARALLELISM, visible_draft
+from discussion import MAX_FOLLOWUPS, PARALLELISM, Schedule, visible_draft
 
 
 class Discussion(unittest.TestCase):
@@ -95,6 +95,114 @@ class Discussion(unittest.TestCase):
         self.assertEqual(calls, ["agy", "codex", "agy"])
         self.assertTrue(done["summary"])
         self.assertEqual(peer.result_view(done)["reply"], "重试时复用请求编号。")
+
+    def test_decision_phrases_and_negations_do_not_override_other_actions(self):
+        for text, expect_summary, crosscheck, allow_ask in [
+                ("大家聊到有结论", True, False, True),
+                ("帮我拿个主意", True, False, True),
+                ("请各自评审，最后给我建议", True, False, True),
+                ("请各自评审，最后给我一个明确的合并建议", True, False, True),
+                ("请各自评审，再决定能否合并", True, False, True),
+                ("请设计会议总结页面", False, False, True),
+                ("意见不一致请追问，最后给出结论", True, True, True),
+                ("看法不一致时给出结论", True, False, True),
+                ("请不要只给建议，最终给出结论", True, False, True),
+                ("不要追问最后总结", True, False, False),
+                ("不要交叉核验，最后总结", True, False, False),
+                ("请各自评审，核实分歧，不用总结", False, True, True),
+                ("只核验，不总结", False, True, True),
+                ("请大家分别给意见，不需要你们给出结论", False, False, True),
+                ("只质询不总结", False, True, True),
+                ("各自给意见，不需要额外总结", False, False, True),
+                ("只听各自的意见", False, False, False)]:
+            with self.subTest(text=text):
+                plan = Schedule.start(self.members, text, self.hub.registry.all(), "you")
+                self.assertEqual(bool(plan.summarize), expect_summary)
+                self.assertEqual(plan.moderation.crosscheck, crosscheck)
+                self.assertEqual(not plan.moderation.no_ask, allow_ask)
+
+    def test_explicit_parallel_requests_start_with_independent_opinions(self):
+        for text in ("请大家并行评审，最后总结", "先独立，再质询", "请独立评审，之后依次核验分歧"):
+            with self.subTest(text=text):
+                plan = Schedule.start(self.members, text, self.hub.registry.all(), "you")
+                self.assertEqual(plan.stage(0), "poll")
+                self.assertEqual(plan.batch(0), self.members[:PARALLELISM])
+
+    def test_no_summary_and_no_followup_override_model_suggestions(self):
+        intent = '意见\n[[PP:INTENT {"decision":true,"crosscheck":true}]]'
+        for i, text in enumerate(("各自评审，不用总结", "只听各自的意见")):
+            turn = self.ask(text, str(i), participants=self.members[:3])
+            done = self.finish(turn, lambda inv, actor, prompt, cwd: intent)
+            self.assertFalse(done["summary"])
+            self.assertCountEqual(done["actors"], self.members[:3])
+            self.assertEqual([m["body"] for m in done["messages"][1:]], ["意见"] * 3)
+
+        def reply(inv, actor, prompt, cwd):
+            if "本轮主持" in prompt:
+                self.assertNotIn("[[PP:VERIFY", prompt)
+                return "有条件通过"
+            return "建议确认。\n[[PP:ASK agy]]"
+
+        done = self.finish(self.ask("请讨论，不要追问，最后总结", "n", participants=self.members[:2]), reply)
+        self.assertEqual(done["actors"], ["agy", "codex", "agy"])
+        self.assertTrue(done["summary"])
+
+    def test_suggested_independent_review_uses_original_context_unless_explicitly_serial(self):
+        for i, text in enumerate(("你们的想法呢？", "请依次说说你们的想法")):
+            def reply(inv, actor, prompt, cwd):
+                if actor == "agy":
+                    return '我的独特观点\n[[PP:INTENT {"decision":false,"independent":true}]]'
+                self.assertEqual("我的独特观点" in prompt, bool(i))
+                return "其他看法"
+            done = self.finish(self.ask(text, str(i), participants=self.members[:3]), reply)
+            self.assertEqual(done["status"], "done", done)
+            self.assertCountEqual(done["actors"], self.members[:3])
+
+    def test_only_selected_members_may_host_and_explicit_voices_cannot_be_skipped(self):
+        def reply(inv, actor, prompt, cwd):
+            return "结论" if "本轮主持" in prompt else "我的判断\n[[PP:END]]"
+        result = self.finish(self.ask("@agy @cc 请分别谈谈原因"), reply)
+        self.assertCountEqual(result["actors"], ["agy", "cc"])
+        result = self.finish(self.ask("@agy @cc 两位聊一下", "two"), reply)
+        self.assertEqual(result["actors"], ["agy", "cc"])
+        result = self.finish(self.ask("大家讨论，由 Codex 主持", "role", participants=self.members[:3]), reply)
+        self.assertEqual(result["actors"], [*self.members[:3], "codex"])
+        with self.assertRaises(rooms.Problem):
+            self.ask("请由 cc 主持", "uninvited", participants=self.members[:2])
+
+    def test_offline_default_host_falls_back_but_named_host_is_retryable(self):
+        for named in (False, True):
+            def reply(inv, actor, prompt, cwd):
+                if actor == "codex" and "本轮主持" not in prompt:
+                    self.hub.registry.remove("agy")
+                if "本轮主持" in prompt and actor == "agy":
+                    raise RuntimeError("主持离线")
+                return "答复"
+            self.hub.registry.register("agy", "agy", ["/bin/cat"])
+            text = "请讨论，最后总结" + ("，由 agy 主持" if named else "")
+            turn = self.ask(text, str(named), participants=self.members[:2])
+            result = self.finish(turn, reply)
+            if not named:
+                self.assertEqual(result["actors"], ["agy", "codex", "codex"])
+                self.assertTrue(result["summary"])
+                continue
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["step"], 2)
+            self.hub.registry.register("agy", "agy", ["/bin/cat"])
+            self.hub.change_turn(turn["id"], "retry")
+            done = self.finish(turn, lambda *args: "恢复后总结")
+            self.assertTrue(done["summary"])
+            self.assertEqual(done["messages"][-1]["actor"], "agy")
+
+    def test_old_schedules_still_finish_without_moderation(self):
+        old = Schedule.load({"schedule": json.dumps({"actors": ["agy", "codex"],
+                                                      "mode": "poll", "summarize": "agy"})})
+        old.accept(0, "codex", "我的意见")
+        old.accept(1, "agy", "另一种看法")
+        self.assertEqual(old.stage(2), "close")
+        self.assertIsNone(old.moderation)
+        self.assertEqual(old.accept(2, "agy", "汇总"), "汇总")
+        self.assertTrue(old.closing)
 
     def test_end_is_semantic_and_replay_keeps_the_original_invitation(self):
         def answer(inv, actor, prompt, cwd):

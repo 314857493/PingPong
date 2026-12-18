@@ -27,13 +27,13 @@ def text_arg(description):
 
 
 ROOM = text_arg("讨论室编号。追问时沿用上次返回的 room_id。")
-MESSAGE = text_arg("问题及对方需要的背景，例如相关文件、已有判断和具体分歧。")
+MESSAGE = text_arg("问题、当前会话的相关背景和已有判断。需要独立意见、最终结论或保留分歧时请写明。")
 WORKSPACE = text_arg("本次讨论涉及项目时传入绝对路径。通用讨论可在首次项目追问时绑定目录。")
 TURN = {"type": "integer", "minimum": 1, "description": "ask_peer 已返回的 turn_id。"}
 REQUEST_ID = text_arg("提交回执丢失时复用原 request_id 和原参数。新发言可省略。")
-TARGET = text_arg("被邀请的 agent ID，可用 list_agents 查询。点名时传入，追问同一位可省略。")
+TARGET = text_arg("单独征求一次意见时填写对方的 ID，可用 list_agents 查询。")
 PARTICIPANTS = {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": True,
-                "description": "群聊参与者的 ID。你也参加时包含自己的 ID。按需追问，需要首位总结时在问题里说明。与 target 二选一。"}
+                "description": "按发言顺序列出参与者的 ID。你和对方一起讨论时包含双方的 ID。与 target 二选一。"}
 FILE_ID = {"type": "integer", "minimum": 1, "description": "当前房间里的不可变文件版本 ID。"}
 FILES = {"type": "array", "maxItems": 64,
          "description": "要共享的 UTF-8 文件。用 path 指定 workspace 下的相对路径，也可同时传 content，或用 id 引用本房间的版本。"
@@ -46,8 +46,15 @@ STEPS = {"type": "array", "minItems": 1, "maxItems": 64,
          "items": schema({"agent": text_arg("Agent ID"), "task": text_arg("这一步的任务"), "output": OUTPUT},
                          ["agent", "task", "output"])}
 TRANSPORT_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)
-DISCUSS = ("单独邀请一位时，用户若希望一起讨论，收到意见后请给出你自己的判断。若有影响结论的分歧或改动需要复核，"
-           "用同一 room_id 调用 ask_peer 继续讨论，通常聚焦一两轮。收敛后用 post_message 写回结论，再回复用户。")
+STAGE_ACTIONS = {"moderate": "梳理意见", "verify": "核实分歧", "close": "整理结论"}
+
+
+def invitation_guide(actor):
+    return ("只向一位征求意见用 target。多人讨论用 participants 列出所有发言者。"
+            f"用户希望你和对方聊到有结论时，在 participants 中同时列出对方的 ID 和你的 ID（{actor}）。"
+            "新进程无法直接看到当前会话，请在 message 中带上必要背景、已有判断和用户的收尾要求。"
+            "PingPong 在同一轮中按需安排追问和总结。返回 pending 时用原 turn_id 调用 wait_for_reply 直至结束，"
+            "将结果带回当前会话，无需重复邀请或另发总结。")
 
 
 def tool_list(actor):
@@ -55,12 +62,9 @@ def tool_list(actor):
         return []
     tools = [
         {"name": "ask_peer", "description":
-         f"以 {actor} 身份邀请本机 agent 讨论、评审或给第二意见，将真实答复带回当前会话。"
-         "点名一位用 target。群聊传 participants，按需追问。可在问题里要求独立给意见或最后总结。"
-         "沿用原群聊可只传 room_id 和新问题。"
-         "新话题省略 room_id，后续讨论复用它。项目问题请传 workspace。用 files 共享评审材料，"
-         "需要依次评审、改稿、验证时一次传入 steps，自动交接，无需手动转发。用 read_room_file 读取交付内容。"
-         "若仍在进行，请主动调用 wait_for_reply，直到收到答复。" + DISCUSS,
+         f"以 {actor} 身份邀请本机 Agent 讨论、评审或给第二意见。{invitation_guide(actor)}"
+         "新话题省略 room_id，沿用原群聊可只传 room_id 和新问题。项目问题请传 workspace。"
+         "用 files 共享评审材料，依次评审、改稿、验证时一次传入 steps 自动交接。用 read_room_file 读取交付内容。",
          "inputSchema": schema({"message": MESSAGE, "target": TARGET, "participants": PARTICIPANTS, "room_id": ROOM, "workspace": WORKSPACE,
                                 "files": FILES, "steps": STEPS, "output": OUTPUT, "request_id": REQUEST_ID}, ["message"])},
         {"name": "list_agents", "description": "列出本机可邀请的 agent 及其 ID。用 ID 指定 ask_peer 的 target。",
@@ -128,14 +132,14 @@ def result_view(turn):
             data["summary"] = turn.get("summary", False)
             if not data["summary"]:
                 data["replies"] = [reply_view(m) for m in replies]
-        elif len(turn["actors"]) == 1 and not turn.get("steps") and not turn.get("output"):
-            data["next"] = DISCUSS
     elif turn["status"] in ("running", "queued"):
         step = turn["step"]
-        speakers = turn.get("speakers") or [turn["actors"][step]]
-        data.update({"status": "pending", "phase": turn["status"], "speaker": speakers[0],
+        speakers = turn.get("speakers", turn["actors"][step:step + 1])
+        data.update({"status": "pending", "phase": turn["status"], "speaker": speakers[0] if speakers else None,
                      "speakers": speakers, "step": step + 1, "steps": len(turn["actors"]),
                      "next": "请用此 turn_id 调用 wait_for_reply 等待答复。"})
+        if turn.get("stage"):
+            data["stage"] = turn["stage"]
         if "created" in turn:
             data["seconds_since_submission"] = max(0, int(time.time() - turn["created"] / 1000))
     else:
@@ -322,10 +326,10 @@ def rpc(actor, msg, watch=None):
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in versions else versions[0],
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "local_discussion", "title": APP_NAME, "version": "1.5.0"},
+                  "serverInfo": {"name": "local_discussion", "title": APP_NAME, "version": "1.6.0"},
                   "instructions": f"用户邀请 Agent 讨论时使用 ask_peer。你在 {APP_NAME} 里的身份是 {actor}。"
-                  "可用 list_agents 查 ID。邀请一位用 target，多人一起讨论用 participants 列出所有发言者。"
-                  "请带上必要背景和项目目录。文件评审传 files，有前后依赖的交接传 steps，按需读取返回的文件版本。" + DISCUSS}
+                  f"可用 list_agents 查 ID。{invitation_guide(actor)}"
+                  "项目问题请传 workspace。文件评审传 files，有前后依赖的交接传 steps，按需读取返回的文件版本。"}
     elif method == "tools/list":
         result = {"tools": tool_list(actor)}
     elif method == "tools/call":
@@ -435,8 +439,8 @@ def main():
     parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--before", type=int)
     invite = parser.add_mutually_exclusive_group()
-    invite.add_argument("--to", dest="target", help="指定要邀请的 agent ID")
-    invite.add_argument("--participants", help="群聊参与者的 ID，用逗号分隔。可在问题中指定独立发言或总结")
+    invite.add_argument("--to", dest="target", help="单独征求一次意见时指定对方的 ID")
+    invite.add_argument("--participants", help="用逗号分隔参与者 ID。一起讨论时包含自己的 ID，可在问题中要求独立发言或总结")
     invite.add_argument("--step", action="append", nargs=3, metavar=("AGENT", "OUTPUT", "TASK"),
                         help="指定接手的 Agent、交付路径、任务，按步骤重复使用")
     options = parser.parse_intermixed_args()
@@ -471,7 +475,13 @@ def main():
                                           "request_id": options.request_id}, first_wait=False)
     if data.get("status") == "pending":
         print(f"第 {data['turn_id']} 轮 · {data['url']}", file=sys.stderr, flush=True)
+    previous = None
     while data.get("status") == "pending":
+        action = STAGE_ACTIONS.get(data.get("stage"))
+        speaker = data.get("speaker")
+        if action and (speaker, action) != previous:
+            print(f"{speaker} · {action}" if speaker else action, file=sys.stderr, flush=True)
+        previous = (speaker, action)
         data = use_tool(options.actor, "wait_for_reply", {"turn_id": data["turn_id"]})
     print(json.dumps(data, ensure_ascii=False, indent=2))
     if data.get("status") in ("failed", "unavailable", "unconfirmed") or (

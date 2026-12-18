@@ -115,11 +115,20 @@ class RoomRepository:
                 latest = (turn["sender"], plan)
         return latest
 
-    def history_for(self, room_id, turn_id, independent):
+    def history_for(self, room_id, turn_id, independent, message_ids=None):
         # Independent speakers see identical context even across batches or retries.
         # In both modes, later questions must never leak into this turn.
         opening = self.db.execute("SELECT id,turn_id,actor,body FROM messages WHERE turn_id=? ORDER BY id LIMIT 1",
                                   (turn_id,)).fetchone()
+        if message_ids is not None:
+            marks = ",".join("?" for _ in message_ids)
+            selected = self.db.execute(f"""
+                SELECT id,turn_id,actor,body FROM messages
+                WHERE turn_id=? AND id>? AND id IN ({marks}) ORDER BY id
+            """, (turn_id, opening["id"], *message_ids)).fetchall()
+            if len(selected) != len(message_ids):
+                raise Problem("本轮核验所引用的发言不可用。")
+            return [opening, *selected]
         latest = turn_id - 1 if independent else turn_id
         history = self.db.execute("""
             SELECT m.id,m.turn_id,m.actor,m.body FROM messages m JOIN turns t ON t.id=m.turn_id

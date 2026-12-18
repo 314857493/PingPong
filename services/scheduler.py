@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from agents import prompt_for
-from discussion import PARALLELISM, Schedule
+from discussion import IncompleteReply, PARALLELISM, Schedule
 from errors import Problem
 from handoff import FileJob
 
@@ -36,7 +36,8 @@ class Batch:
         # who has already launched or silently discard a failed slot.
         available = {key for key, agent in agents.items() if agent.command}
         reserved = self.active.keys() | self.errors.keys()
-        if (available - reserved).intersection(self.schedule.actors[self.step:]):
+        if (self.schedule.stage(self.step) in ("moderate", "close") or
+                (available - reserved).intersection(self.schedule.actors[self.step:])):
             self.schedule.refresh(self.step, available | reserved)
         pending = (key for key in self.schedule.batch(self.step) if key not in reserved)
         self.waiting = list(pending)[:len(self.waiting)]
@@ -123,28 +124,46 @@ class Scheduler:
         batch.refresh(agents)
         stage = batch.schedule.stage(batch.step)
         self.repo.start(batch.turn_id, batch.schedule)
-        history = self.repo.history_for(room_id, batch.turn_id, stage == "poll")
+        check = batch.schedule.moderation.verification if stage == "verify" else None
+        history = self.repo.history_for(room_id, batch.turn_id, stage == "poll",
+                                       check["message_ids"] if check else None)
         files = self.repo.files.inputs(room_id, batch.turn_id, batch.schedule, independent=stage == "poll")
+        if check:
+            wanted = set(check["file_ids"])
+            files = [file for file in files if file["id"] in wanted]
+            if len(files) != len(wanted):
+                raise Problem("本轮核验所引用的文件版本不可用。")
         actor = batch.waiting.pop(0)
+        members = [a for a in dict.fromkeys(batch.schedule.actors) if a in agents and agents[a].command]
+        opinions = [m for m in history if m["turn_id"] == batch.turn_id][1:]
+        briefing = batch.schedule.briefing(batch.step, actor, members, opinions, files)
         invocation = self.invocation(agents)
         spec = batch.schedule.steps[batch.step] if batch.schedule.steps else {}
         output = spec.get("output", batch.schedule.output)
         handoff = None
-        if files or output:
+        # A verification always runs in its own input directory, even if it
+        # references messages alone. Never fall back to the room's project.
+        if files or output or check:
             invocation.input_file_ids = [meta["id"] for meta in files]
             handoff = FileJob(room_id, batch.turn_id, actor, spec.get("task", ""), output,
                               stage == "poll", files)
-        invocation.progress = partial(self.bus.progress, batch.turn_id, actor, invocation)
+        if stage != "moderate":
+            # A moderator may return only a private verification request. Commit
+            # a public conclusion atomically after the entire answer is parsed.
+            invocation.progress = partial(self.bus.progress, batch.turn_id, actor, invocation)
         batch.active[actor] = invocation
         if batch.waiting:
             self.ready[room_id] = None  # Rotate after each speaker, even inside a poll.
         self.bus.publish(room_id, batch.turn_id)
-        return batch, actor, invocation, stage, history, agents, handoff
+        return batch, actor, invocation, stage, history, agents, handoff, briefing
 
-    def _finish(self, room_id, batch, actor, invocation, answer, error):
+    def _finish(self, room_id, batch, actor, invocation, stage, briefing, answer, error):
+        if self.batches.get(room_id) is not batch or batch.active.get(actor) is not invocation:
+            return
         row = self.repo.turn_row(batch.turn_id)
         # A stop followed by an immediate retry can already have requeued this turn.
-        if row["status"] == "running":
+        if (row["status"] == "running" and (row["step"] or 0) == batch.step
+                and batch.schedule.stage(batch.step) == stage):
             # Stage the transition from committed state. A failed transaction must
             # leave the speaker, draft, schedule and progress intact for a retry.
             schedule, step = Schedule.load(row), row["step"] or 0
@@ -153,8 +172,14 @@ class Scheduler:
             if error:
                 errors[actor] = error
             else:
-                body = schedule.accept(step, actor, answer)
-                step += 1
+                try:
+                    body = schedule.accept(step, actor, answer, briefing)
+                    step += 1
+                except IncompleteReply as exc:
+                    # accept() stages poll order and intent in memory. Keep
+                    # the previous durable plan if this reply is rejected.
+                    schedule = Schedule.load(row)
+                    errors[actor] = str(exc)
             if len(batch.active) > 1:
                 status = "running"
             elif batch.waiting:
@@ -214,18 +239,19 @@ class Scheduler:
                     continue
                 if not job:
                     continue
-                batch, actor, invocation, stage, history, agents, handoff = job
+                batch, actor, invocation, stage, history, agents, handoff, briefing = job
                 speakers, reply_to = list(batch.schedule.actors), batch.schedule.reply_to
 
             # Only a worker holding a slot may launch a CLI. No service lock during I/O.
             answer = error = ""
             try:
                 prompt = prompt_for(actor, history, stage, agents, speakers, reply_to,
-                                    handoff=bool(handoff and handoff.output))
+                                    handoff=bool(handoff and handoff.output), moderation=briefing)
                 if handoff:
                     base = self.repo.runs / room_id
                     base.mkdir(parents=True, exist_ok=True)
-                    answer, invocation.delivery = handoff.deliver(invocation, prompt, base, batch.workspace,
+                    project = "" if stage == "verify" else batch.workspace
+                    answer, invocation.delivery = handoff.deliver(invocation, prompt, base, project,
                                                                   self._read_file)
                 else:
                     answer = invocation.run(actor, prompt, batch.workspace or self.empty_workspace)
@@ -236,7 +262,7 @@ class Scheduler:
             with self.bus.changed:
                 while not self.bus.closing:
                     try:
-                        self._finish(room_id, batch, actor, invocation, answer, error)
+                        self._finish(room_id, batch, actor, invocation, stage, briefing, answer, error)
                     except Exception as exc:
                         if storage_busy(exc):
                             # Release the shared lock during backoff. The answer stays

@@ -70,6 +70,8 @@ class RoomService:
         step = row["step"] or 0
         speakers = self.scheduler.speakers(row, schedule)
         details = {"steps": schedule.steps} if schedule.steps else {}
+        if row["status"] in ("queued", "running"):
+            details["stage"] = schedule.stage(step)
         if schedule.output:
             details["output"] = schedule.output
         return {**details, "id": row["id"], "room_id": row["room_id"], "status": row["status"],

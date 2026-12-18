@@ -203,7 +203,7 @@ function drawChoices() {
     const line = element("div", "example-line"), copy = element("button", "icon-button copy");
     copy.setAttribute("aria-label", "复制 " + agent.name + " 邀请示例");
     copy.append(icon("copy"));
-    line.append(element("p", "", "请邀请 " + peers.join("、") + " 一起讨论这个方案，最后总结共识和分歧。"), copy);
+    line.append(element("p", "", "请你和 " + peers.join("、") + " 一起讨论这个方案，最后给出结论。有分歧的地方请说明原因。"), copy);
     example.append(heading, line);
     examples.append(example);
   }
@@ -390,14 +390,22 @@ function messageNode(message, conclusion, streaming = false, turn = null) {
   return article;
 }
 
+const stageActions = {moderate: "梳理意见", verify: "核实分歧", close: "整理结论"};
+
+function turnActivity(turn, speakers = turn.speakers) {
+  const actor = speakers.map(agentName).join("、");
+  const action = stageActions[turn.stage];
+  const who = actor ? actor + " " : "";
+  if (turn.status === "queued") return "等待 " + who + (action || "发言");
+  return who + "正在" + (action || "思考") + "…";
+}
+
 function turnStatus(turn) {
   const active = ["queued", "running"].includes(turn.status);
-  const actor = turn.speakers.map(agentName).join("、");
-  const label = {queued: "等待 " + actor + " 发言", running: actor + " 正在思考…",
-                 stopped: "本轮已停止", failed: turn.error};
+  const label = active ? turnActivity(turn) : turn.status === "stopped" ? "本轮已停止" : turn.error;
   const row = element("div", "turn-status " + turn.status);
   if (active) row.append(element("i", "activity-dot"));
-  row.append(element("span", "", label[turn.status]));
+  row.append(element("span", "", label));
   const action = active ? "stop" : "retry";
   const button = element("button", "turn-action");
   button.type = "button";
@@ -409,7 +417,7 @@ function turnStatus(turn) {
 }
 
 function showDraft(message) {
-  const {nodes, row, speakers} = liveTurn;
+  const {nodes, row, turn} = liveTurn;
   const {actor, body, reset, model} = message;
   const node = nodes.get(actor);
   if (node && !reset) {
@@ -430,10 +438,12 @@ function showDraft(message) {
     node?.remove();
     nodes.delete(actor);
   }
-  const waiting = speakers.filter(id => !nodes.has(id)).map(agentName);
+  // Keep the stage visible while the verification or conclusion streams in.
+  if (stageActions[turn.stage]) return;
+  const waiting = turn.speakers.filter(id => !nodes.has(id));
   const label = row.querySelector("span");
   label.hidden = row.querySelector("i").hidden = !waiting.length;
-  label.textContent = waiting.length ? waiting.join("、") + " 正在思考…" : "";
+  label.textContent = waiting.length ? turnActivity(turn, waiting) : "";
 }
 
 function nearEnd() {
@@ -461,9 +471,9 @@ function drawRoom(room, previews = []) {
     const row = turnStatus(turn);
     content.append(row);
     if (turn.status === "running") {
-      liveTurn = {id: turn.id, speakers: turn.speakers, row, nodes: new Map()};
+      liveTurn = {turn, row, nodes: new Map()};
       previews.forEach(showDraft);
-      activeLabels.push(turn.speakers.map(agentName).join("、") + " 正在发言");
+      activeLabels.push(turnActivity(turn));
     }
   }
 
@@ -645,7 +655,7 @@ async function watch() {
       const previous = timeline.previews.get(change.actor);
       const body = change.reset ? change.body : (previous?.body || "") + change.body;
       timeline.previews.set(change.actor, {...change, body});
-      if (liveTurn?.id === data.turn) showDraft(change);
+      if (liveTurn?.turn.id === data.turn) showDraft(change);
     }
     if (follow) stream.scrollTop = stream.scrollHeight;
   });
