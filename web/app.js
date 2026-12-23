@@ -6,7 +6,6 @@ const legacyRoot = "/api";
 const appName = $(".brand strong").textContent;
 let choices = [], names = new Map([["you", "你"]]);
 let selected = [], catalogKey = "";
-const selections = new Map();
 let logos = new Map();
 const stream = $("#stream");
 const input = $("#message");
@@ -17,9 +16,9 @@ let mention = null;
 const narrow = matchMedia("(max-width: 680px)");
 const clock = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
 const dayLabel = new Intl.DateTimeFormat("zh-CN", {month: "long", day: "numeric", weekday: "short"});
-const drafts = new Map();
-const pendingSends = new Map();
-let roomId = "", guide = false, events, timeline, liveTurn, online = false, posting = false;
+const drafts = new RoomDrafts();
+let draft = drafts.get("");
+let roomId = "", guide = false, events, timeline, liveTurn, online = false;
 let roomList = [], lastDisplay = "", lastActivity = "";
 
 function element(tag, className, text) {
@@ -221,7 +220,7 @@ function selectMembers(ids) {
   for (const box of $("#participants").querySelectorAll("input")) box.checked = selected.includes(box.value);
   firstSpeaker.disabled = selected.length < 2;
   firstSpeaker.replaceChildren(speakerIdentity(selected[0]));
-  if (selected.length > 1) firstSpeaker.append(element("span", "speaker-suffix", "先发言"));
+  if (selected.length > 1) firstSpeaker.append(element("span", "speaker-suffix", "默认先发言"));
   if (!firstSpeaker.disabled) firstSpeaker.append(icon("down"));
   if (firstSpeaker.disabled) closeSpeakerMenu();
   else if (!speakerMenu.hidden) openSpeakerMenu(document.activeElement.value);
@@ -240,7 +239,7 @@ function syncAgents(agents, room) {
     choices = agents.filter(a => a.available);
     drawChoices();
   }
-  const ids = selections.get(roomId) || (room?.participants?.length ? room.participants : choices.map(a => a.id));
+  const ids = draft.participants || (room?.participants?.length ? room.participants : choices.map(a => a.id));
   if (changed || JSON.stringify(ids) !== JSON.stringify(selected)) selectMembers(ids);
 }
 
@@ -262,7 +261,7 @@ function post(path, data) {
 function updateInput() {
   const writing = Boolean(input.value.trim());
   const sharing = !writing && review?.hasFiles();
-  $("#send").disabled = posting || !online || review?.reading() || (!sharing && (!selected.length || !writing));
+  $("#send").disabled = draft.posting || !online || review?.reading() || (!sharing && (!selected.length || !writing));
   $("#send span").textContent = sharing ? "分享" : "发送";
   input.style.height = "auto";
   if (input.scrollHeight) input.style.height = Math.min(180, Math.max(50, input.scrollHeight)) + "px";
@@ -385,6 +384,16 @@ function messageNode(message, conclusion, streaming = false, turn = null) {
   header.append(when);
   if (conclusion) header.append(element("span", "conclusion", "讨论总结"));
   column.append(header, streaming ? element("div", "message-body", message.body) : markdown(message.body));
+  if (message.background) {
+    // Rebuilding citations or reconnecting must not collapse an open excerpt.
+    const {backgrounds} = timeline;
+    if (!backgrounds.has(message.id)) {
+      const block = element("details", "message-background");
+      block.append(element("summary", "", "讨论背景"), element("div", "", message.background));
+      backgrounds.set(message.id, block);
+    }
+    column.append(backgrounds.get(message.id));
+  }
   if (!streaming) review?.decorate(column, message, turn);
   article.append(avatar(message.actor), column);
   return article;
@@ -396,8 +405,9 @@ function turnActivity(turn, speakers = turn.speakers) {
   const actor = speakers.map(agentName).join("、");
   const action = stageActions[turn.stage];
   const who = actor ? actor + " " : "";
-  if (turn.status === "queued") return "等待 " + who + (action || "发言");
-  return who + "正在" + (action || "思考") + "…";
+  const progress = turn.error && turn.stage === "poll" ? "已完成 " + turn.step + "/" + turn.actors.length + " · " : "";
+  if (turn.status === "queued") return progress + "等待 " + who + (action || "发言");
+  return progress + who + "正在" + (action || "思考") + "…";
 }
 
 function turnStatus(turn) {
@@ -413,6 +423,11 @@ function turnStatus(turn) {
   button.dataset.turn = turn.id;
   button.append(icon(active ? "stop" : "retry"), active ? "停止" : "从这里继续");
   row.append(button);
+  if (active && turn.error) {
+    const error = element("span", "partial-error", turn.error);
+    error.setAttribute("role", "status");
+    row.append(error);
+  }
   return row;
 }
 
@@ -439,7 +454,7 @@ function showDraft(message) {
     nodes.delete(actor);
   }
   // Keep the stage visible while the verification or conclusion streams in.
-  if (stageActions[turn.stage]) return;
+  if (stageActions[turn.stage] || turn.error) return;
   const waiting = turn.speakers.filter(id => !nodes.has(id));
   const label = row.querySelector("span");
   label.hidden = row.querySelector("i").hidden = !waiting.length;
@@ -496,6 +511,7 @@ function drawRoom(room, previews = []) {
       }
       content.append(node);
     }
+    review?.turnNotices(content, turn);
     if (turn.status !== "done") appendStatus(turn);
   }
   $("#transcript").replaceChildren(content);
@@ -578,7 +594,8 @@ function receiveRoom(data, snapshot) {
     return drawRoom(null);
   }
   if (snapshot) {
-    timeline = {turns: new Map(), nodes: new Map(), before: data.room.next_before, restore: readingPosition()};
+    timeline = {turns: new Map(), nodes: new Map(), backgrounds: timeline?.backgrounds || new Map(),
+      before: data.room.next_before, restore: readingPosition()};
   }
   timeline.room = data.room;
   timeline.running = data.running;
@@ -677,20 +694,21 @@ async function watch() {
 function openRoute() {
   closeSpeakerMenu();
   closeMentions();
-  drafts.set(roomId, input.value);
+  draft.text = input.value;
   events?.close();
   timeline = null;
   const hash = window.location.hash;
   roomId = hash.match(/^#room\/([0-9a-f]{16})$/)?.[1] || "";
   guide = hash === "#clients";
-  review?.enter(roomId);
+  draft = guide ? new RoomDraft() : drafts.get(roomId);
+  review?.enter(roomId, draft.files);
   $("#guide").hidden = !guide;
   $("#chat").hidden = guide;
   setDrawer(false);
   lastDisplay = "";
   drawRoom(null);
   drawHistory();
-  input.value = drafts.get(roomId) || "";
+  input.value = draft.text;
   online = false;
   showError("");
   updateInput();
@@ -715,7 +733,7 @@ document.addEventListener("keydown", event => {
 $("#participants").addEventListener("change", event => {
   const box = event.target;
   selectMembers(box.checked ? [...selected, box.value] : selected.filter(id => id !== box.value));
-  selections.set(roomId, [...selected]);
+  draft.participants = [...selected];
 });
 firstSpeaker.addEventListener("click", () => {
   if (speakerMenu.hidden) openSpeakerMenu();
@@ -732,7 +750,7 @@ speakerMenu.addEventListener("click", event => {
   if (!row) return;
   closeSpeakerMenu();
   selectMembers([row.value, ...selected.filter(id => id !== row.value)]);
-  selections.set(roomId, [...selected]);
+  draft.participants = [...selected];
   firstSpeaker.focus({preventScroll: true});
 });
 speakerMenu.addEventListener("keydown", event => {
@@ -831,41 +849,42 @@ $("#composer").addEventListener("submit", async event => {
   event.preventDefault();
   if ($("#send").disabled) return;
   closeMentions();
-  const sourceRoom = roomId, message = input.value.trim();
-  const attachments = review ? review.attachments() : [];
-  if (!attachments) return;
-  const payload = {room_id: sourceRoom, message, participants: [...selected]};
-  if (attachments.length) {
-    const items = attachments.map(review.serialize);
-    if (message) payload.files = items;
-    else {
-      delete payload.participants;
-      payload.note = true;
-      payload.message = attachments.length === 1 ? "分享了 " + attachments[0].path : "分享了 " + attachments.length + " 个文件";
-      payload.add_files = items;
-    }
-  }
-  let pending = pendingSends.get(sourceRoom);
-  if (!pending || JSON.stringify(pending.payload) !== JSON.stringify(payload)) {
-    pending = {payload, request_id: crypto.randomUUID()};
-    pendingSends.set(sourceRoom, pending);
-  }
-  posting = true;
+  const sourceRoom = roomId, source = draft, message = input.value.trim();
+  const plan = review?.prepare(!message);
+  if (review && !plan) return;
+  const payload = {room_id: sourceRoom, message, ...plan?.fields};
+  if (!payload.note) payload.participants = [...selected];
+  const pending = source.request(payload);
+  source.posting = true;
   showError(""); updateInput();
   try {
     const path = events.legacy ? legacyRoot + "/turns" :
       (sourceRoom ? apiRoot + "/rooms/" + sourceRoom + "/turns" : apiRoot + "/turns");
     const turn = await post(path, {...pending.payload, request_id: pending.request_id});
-    pendingSends.delete(sourceRoom);
-    review?.sent(sourceRoom, turn, attachments);
-    if (pending.payload.participants && JSON.stringify(selections.get(sourceRoom)) === JSON.stringify(pending.payload.participants)) selections.delete(sourceRoom);
-    if (roomId === sourceRoom && !guide) {
-      if (input.value.trim() === message) input.value = "";
-      if (!sourceRoom) window.location.hash = "room/" + turn.room_id;
-      else stream.scrollTop = stream.scrollHeight;
-    } else if (drafts.get(sourceRoom)?.trim() === message) drafts.delete(sourceRoom);
-  } catch (error) { if (sourceRoom === roomId) showError(error.message); }
-  finally { posting = false; updateInput(); }
+    if (draft === source || roomId === turn.room_id) draft.text = input.value;
+    source.sent(message);
+    review?.sent(sourceRoom, turn, plan);
+    if (!sourceRoom) drafts.created(source, turn.room_id, draft);
+    else drafts.advance(source, sourceRoom);
+    if (draft === source && !guide) {
+      input.value = source.text;
+      if (!sourceRoom) {
+        // Until hashchange, another submit would create a second room.
+        online = false;
+        events.close();
+        window.location.hash = "room/" + turn.room_id;
+      } else stream.scrollTop = stream.scrollHeight;
+    }
+    // The sidebar may already be showing the new room. Rebind just the
+    // composer, keeping the live stream and the loaded file catalog.
+    if (roomId === turn.room_id && draft !== drafts.get(roomId)) {
+      draft = drafts.get(roomId);
+      input.value = draft.text;
+      review?.resume(draft.files);
+      if (draft.participants) selectMembers(draft.participants);
+    }
+  } catch (error) { if (draft === source) showError(error.message); }
+  finally { source.posting = false; updateInput(); }
 });
 
 $("#transcript").addEventListener("click", async event => {

@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
@@ -10,22 +11,33 @@ from cli_output import JsonReply, model_name
 from ._base import Adapter, Capabilities
 
 
-def dsh_model(session_id):
+def dsh_model(session_id, read):
     # DSH flushes this invocation's session before emitting "final". Only the
     # committed assistant message has a source model; tool calls may use other models.
     if not isinstance(session_id, str) or not re.fullmatch(r"session-[0-9a-f-]{36}", session_id):
         return ""
     root = Path(os.environ.get("DSH_HOME", Path.home() / ".dsh")) / "sessions"
     try:
-        logs = (p for p in root.glob(f"*/{session_id}/session*.jsonl*")
-                if re.fullmatch(r"session(?:\.v\d+)?\.jsonl(?:\.zstd)?", p.name))
-        path = max(logs, key=lambda p: p.stat().st_mtime_ns, default=None)
-        if path is None:
+        logs = []
+        for candidate in root.glob(f"*/{session_id}/session*.jsonl*"):
+            if not re.fullmatch(r"session(?:\.v\d+)?\.jsonl(?:\.zstd)?", candidate.name):
+                continue
+            info = candidate.lstat()
+            if stat.S_ISREG(info.st_mode):
+                logs.append((info.st_mtime_ns, candidate))
+        if not logs:
             return ""
-        if path.suffix == ".zstd":
-            data = subprocess.check_output(["zstd", "-qdc", str(path)], stderr=subprocess.DEVNULL, timeout=3)
-        else:
-            data = path.read_bytes()
+        _, path = max(logs)
+
+        def open_log(name, flags):
+            return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+        # Check the descriptor too, in case the log changed during discovery.
+        # Pass that same handle to zstd so it never reopens a substituted path.
+        with open(path, "rb", opener=open_log) as log:
+            if not stat.S_ISREG(os.fstat(log.fileno()).st_mode):
+                return ""
+            data = read(["zstd", "-qdc"], timeout=3, stdin=log) if path.suffix == ".zstd" else log.read()
         for line in reversed(data.splitlines()):
             event = json.loads(line)
             if event["type"] == "assistant/message":
@@ -44,6 +56,21 @@ class DshReply(JsonReply):
         kind = event.get("type")
         if kind == "session":
             self.session_id = event.get("sessionId")
+        elif kind in ("tool_call", "tool_result") and self.session_id:
+            # The headless projection normally includes sessionId only in its header.
+            if event.get("sessionId", self.session_id) != self.session_id:
+                return
+            if kind == "tool_call" and event.get("tool") in ("read", "glob", "grep"):
+                self.tool_started(event.get("callId"))
+            elif kind == "tool_result":
+                key, error = event.get("callId"), event.get("error")
+                # DSH projects typed failures separately from tool result
+                # text. Attribute file denials only to matching read calls.
+                if (event.get("status") == "error" and isinstance(error, dict)
+                        and error.get("code") in ("FS_PERMISSION_DENIED", "FS_SANDBOX_DENIED",
+                                                  "AUTO_REVIEW_DENIED", "PERMISSION_DENIED", "PERMISSION_REJECTED")):
+                    self.record_denial("read_file" if self.tool_active(key) else "tool")
+                self.tool_finished(key, event.get("status") == "completed" and not error)
         elif kind == "status" and event.get("phase") == "step_start":
             self.has_deltas = False
             self.step = None
@@ -61,10 +88,13 @@ class DshReply(JsonReply):
         elif kind == "final":
             reason = event.get("reason") or {}
             if reason.get("kind", "completed") != "completed":
-                self.error = (reason.get("error") or {}).get("message") or reason["kind"]
+                self.fail((reason.get("error") or {}).get("message") or reason["kind"])
                 return
-            self.answer = event.get("text")
-            self.model = model_name(event.get("model")) or dsh_model(event.get("sessionId"))
+            self.finish(event.get("text"), model=event.get("model"))
+            self.session_id = event.get("sessionId") or self.session_id
+
+    def lookup_model(self, read):
+        return dsh_model(self.session_id, read)
 
 
 class Dsh(Adapter):

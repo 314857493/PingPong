@@ -1,12 +1,22 @@
 """Immutable room-scoped revisions. Publishing participates in the caller's SQLite transaction."""
 
+import json
+
+from discussion import Schedule
 from errors import Problem
 from handoff import Document, MAX_INPUT_BYTES, check_names, planned_outputs
 
 
 META = """SELECT f.id, f.room_id, f.path, f.version, f.parent_id, f.sha256, f.size,
-                 f.message_id, m.actor, m.turn_id, m.created
+                 f.message_id, m.actor, m.turn_id, m.created, f.based_on_excerpts
           FROM room_files f JOIN messages m ON m.id=f.message_id"""
+
+
+def file_view(row):
+    data = dict(row)
+    if data.pop("based_on_excerpts"):
+        data["based_on_excerpts"] = True
+    return data
 
 
 class RoomFiles:
@@ -21,6 +31,7 @@ class RoomFiles:
                 path TEXT NOT NULL, version INTEGER NOT NULL,
                 parent_id INTEGER REFERENCES room_files(id), sha256 TEXT NOT NULL REFERENCES file_contents(sha256),
                 size INTEGER NOT NULL, message_id INTEGER NOT NULL REFERENCES messages(id),
+                based_on_excerpts INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(room_id,path,version), UNIQUE(message_id,path)
             );
             CREATE INDEX IF NOT EXISTS file_history ON room_files(room_id,id);
@@ -34,11 +45,29 @@ class RoomFiles:
             );
         """)
 
+    def migrate(self):
+        """Run once, inside the repository migration after messages.input_notice is available."""
+        if any(col["name"] == "based_on_excerpts" for col in self.db.execute("PRAGMA table_info(room_files)")):
+            return
+        self.db.execute("ALTER TABLE room_files ADD COLUMN based_on_excerpts INTEGER NOT NULL DEFAULT 0")
+        # A parent is always published first. Follow explicit, byte-identical
+        # revisions in one pass, without reading blobs or copying attachment names.
+        limited = {}
+        for row in self.db.execute("""
+                SELECT f.id, f.room_id, f.path, f.sha256, f.parent_id, m.input_notice
+                FROM room_files f JOIN messages m ON m.id=f.message_id ORDER BY f.id
+        """):
+            key = row["room_id"], row["path"], row["sha256"]
+            notice = row["input_notice"]
+            if limited.get(row["parent_id"]) == key or (notice and json.loads(notice).get("partial")):
+                limited[row["id"]] = key
+        self.db.executemany("UPDATE room_files SET based_on_excerpts=1 WHERE id=?", ((i,) for i in limited))
+
     def metadata(self, room_id, file_id):
         row = self.db.execute(META + " WHERE f.room_id=? AND f.id=?", (room_id, file_id)).fetchone()
         if row is None:
             raise Problem("本讨论中找不到该文件版本。", 404, "file_not_found")
-        return dict(row)
+        return file_view(row)
 
     def content(self, meta):
         return self.db.execute("SELECT data FROM file_contents WHERE sha256=?", (meta["sha256"],)).fetchone()[0]
@@ -52,7 +81,7 @@ class RoomFiles:
             self.metadata(room_id, before)
         rows = self.db.execute(META + " WHERE f.room_id=? AND f.id<? ORDER BY f.id DESC LIMIT ?",
                                (room_id, before or 2**63 - 1, limit + 1)).fetchall()
-        return {"room_id": room_id, "files": [dict(f) for f in rows[:limit]],
+        return {"room_id": room_id, "files": [file_view(f) for f in rows[:limit]],
                 "next_before": rows[limit - 1]["id"] if len(rows) > limit else None}
 
     def annotate(self, messages):
@@ -68,20 +97,33 @@ class RoomFiles:
                     SELECT a.message_id AS attachment, v.* FROM message_files a
                     JOIN ({META}) v ON v.id=a.file_id WHERE a.message_id IN ({marks}) ORDER BY a.file_id
             """, batch):
-                item = dict(row)
+                item = file_view(row)
                 by_id[item.pop("attachment")].setdefault("files", []).append(item)
 
     def select(self, room_id, turn_id, message_id, items, merge=False):
         """A selection, including [], resets the scope. Editing a copy keeps the other documents."""
-        for item in items:
-            if isinstance(item, Document) and item.parent_id is not None:
-                if self.metadata(room_id, item.parent_id)["path"] != item.path:
-                    raise Problem("原文件版本与当前路径不一致。", 400, "invalid_parent")
         if not merge:
             self.db.execute("INSERT INTO file_selections VALUES(?,?)", (room_id, turn_id))
         self.attach(room_id, message_id, items)
 
-    def attach(self, room_id, message_id, items):
+    def _publish(self, room_id, message_id, item, input_notice):
+        limited = bool(input_notice and input_notice.get("partial"))
+        if item.parent_id is not None:
+            parent = self.metadata(room_id, item.parent_id)
+            if parent["path"] != item.path:
+                raise Problem("原文件版本与当前路径不一致。", 400, "invalid_parent")
+            if parent["sha256"] == item.digest and parent.get("based_on_excerpts"):
+                limited = True
+        version = self.db.execute("""
+            SELECT COALESCE(MAX(version),0)+1 FROM room_files WHERE room_id=? AND path=?
+        """, (room_id, item.path)).fetchone()[0]
+        self.db.execute("INSERT OR IGNORE INTO file_contents VALUES(?,?)", (item.digest, item.data))
+        return self.db.execute("""
+            INSERT INTO room_files(room_id,path,version,parent_id,sha256,size,message_id,based_on_excerpts)
+            VALUES(?,?,?,?,?,?,?,?)
+        """, (room_id, item.path, version, item.parent_id, item.digest, len(item.data), message_id, limited)).lastrowid
+
+    def attach(self, room_id, message_id, items, *, input_notice=None):
         names, total = [], 0
         for item in items:
             if isinstance(item, Document):
@@ -95,41 +137,62 @@ class RoomFiles:
         if total > MAX_INPUT_BYTES:
             raise Problem("本次提供的文件合计超过 8 MiB。", 413, "file_too_large")
         for item in items:
-            if isinstance(item, Document):
-                version = self.db.execute("""
-                    SELECT COALESCE(MAX(version),0)+1 FROM room_files WHERE room_id=? AND path=?
-                """, (room_id, item.path)).fetchone()[0]
-                self.db.execute("INSERT OR IGNORE INTO file_contents VALUES(?,?)", (item.digest, item.data))
-                file_id = self.db.execute("""
-                    INSERT INTO room_files(room_id,path,version,parent_id,sha256,size,message_id)
-                    VALUES(?,?,?,?,?,?,?)
-                """, (room_id, item.path, version, item.parent_id, item.digest, len(item.data), message_id)).lastrowid
-            else:
-                file_id = item
+            file_id = self._publish(room_id, message_id, item, input_notice) if isinstance(item, Document) else item
             self.db.execute("INSERT INTO message_files VALUES(?,?)", (message_id, file_id))
 
-    def inputs(self, room_id, turn_id, schedule, independent=False):
-        # The persisted first-launch boundary also pins file inputs after a restart.
-        # Transcript order, not file creation time, determines the current revision.
+    def _selected(self, room_id, turn_id=None, independent=False):
+        # A running turn has a frozen history boundary. A future turn will see
+        # all published attachments, even a late reply to a previously retried turn.
         rows = self.db.execute(f"""
             SELECT f.* FROM message_files a
             JOIN ({META}) f ON f.id=a.file_id
             JOIN messages m ON m.id=a.message_id
             JOIN turns t ON t.id=m.turn_id
-            JOIN turns current ON current.id=?
-            WHERE f.room_id=? AND t.room_id=f.room_id
+            LEFT JOIN turns current ON current.id=:turn
+            WHERE f.room_id=:room AND t.room_id=:room
             AND t.id >= COALESCE((SELECT MAX(turn_id) FROM file_selections
-                                   WHERE room_id=f.room_id AND turn_id<=current.id), 0)
+                                   WHERE room_id=:room AND (:turn IS NULL OR turn_id<=:turn)), 0)
             AND (
-                (t.id<current.id AND (current.context_id IS NULL OR m.id<=current.context_id))
-                OR (t.id=current.id AND (?=0 OR m.id=(SELECT MIN(id) FROM messages WHERE turn_id=current.id))))
+                :turn IS NULL
+                OR (t.id<current.id AND (current.context_id IS NULL OR m.id<=current.context_id))
+                OR (t.id=:turn AND (:independent=0 OR m.id=(SELECT MIN(id) FROM messages WHERE turn_id=:turn))))
             ORDER BY t.id DESC,m.id DESC
-        """, (turn_id, room_id, independent))
-        # Only explicit submissions consume the upload budget. Pin immutable
-        # metadata here; the worker reads the bodies one at a time.
+        """, {"turn": turn_id, "room": room_id, "independent": independent})
+        # The most recent attachment in transcript order wins, even when it
+        # explicitly pins an older version of a path.
         selected = {}
         for row in rows:
             selected.setdefault(row["path"], row)
+        return selected
+
+    def current_ids(self, room_id):
+        # Listing an old conflicting selection must still allow the user to replace it.
+        selected = self._selected(room_id)
+        return [selected[path]["id"] for path in sorted(selected)]
+
+    def cleared(self, room_id, turn_id):
+        reset = self.db.execute("SELECT 1 FROM file_selections WHERE room_id=? AND turn_id<=? LIMIT 1",
+                                (room_id, turn_id)).fetchone()
+        # Reports produced during this turn must not reopen the original project
+        # for the next poll batch, handoff step or summary.
+        return reset is not None and not self._selected(room_id, turn_id, independent=True)
+
+    def check_pending(self, room_id, turn_id):
+        """Check the inherited selection and all reserved outputs in the same transaction."""
+        reset = self.db.execute("SELECT COALESCE(MAX(turn_id),0) FROM file_selections WHERE room_id=?",
+                                (room_id,)).fetchone()[0]
+        if turn_id < reset:
+            return  # An old delivery cannot affect a newer, explicitly replaced selection.
+        paths = list(self._selected(room_id))
+        for row in self.db.execute("""
+                SELECT plan,schedule FROM turns
+                WHERE room_id=? AND id>=? AND status IN ('queued','running') ORDER BY id
+        """, (room_id, reset)):
+            paths.extend(planned_outputs(Schedule.load(row)))
+        check_names(dict.fromkeys(paths))
+
+    def inputs(self, room_id, turn_id, schedule, independent=False):
+        selected = self._selected(room_id, turn_id, independent)
         # Reusing the exact same path creates a revision, including across steps.
         check_names(dict.fromkeys([*selected, *planned_outputs(schedule)]))
-        return [dict(selected[path]) for path in sorted(selected)]
+        return [file_view(selected[path]) for path in sorted(selected)]

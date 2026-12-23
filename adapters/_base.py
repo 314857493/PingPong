@@ -21,11 +21,13 @@ class Capabilities:
 
 
 class Adapter:
-    """A plain command accepts the prompt on stdin and writes its answer to stdout."""
+    """Providers return conversational text unless they explicitly deliver an artifact."""
 
     icon = ""
     order = 100
     selection = None
+    file_workspace_only = False
+    report_from_stdout = False
     capabilities = Capabilities(file_output=True)
 
     def discover(self):
@@ -41,6 +43,29 @@ class Adapter:
 
     def prepare(self, command, prompt, workspace, progress):
         return list(command), ReplyStream(prompt + "\n", progress)
+
+    def handoff_base(self, base):
+        """Parent of the generated private directory for a file invocation."""
+        return base
+
+    def prepare_files(self, command, prompt, workspace, progress):
+        """The caller has staged a non-empty selection in a fresh handoff directory."""
+        return self.prepare(command, prompt, workspace, progress)
+
+    def prepare_text(self, command, prompt, workspace, progress):
+        """Adapters can omit tool-specific guidance on a text-only retry."""
+        return self.prepare(command, prompt, workspace, progress)
+
+    def start_selection(self, binary, query):
+        """Existing plugins keep their selection(binary, workspace, env) callback."""
+        if self.selection:
+            query.start(self.selection, binary, query.workspace, query.env)
+
+
+class PlainCommand(Adapter):
+    """A registered filter may use stdout itself as a new report and stderr for diagnostics."""
+
+    report_from_stdout = True
 
 
 class MessagesAdapter(Adapter):

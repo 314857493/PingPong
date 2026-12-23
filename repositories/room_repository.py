@@ -6,9 +6,9 @@ import time
 import uuid
 from pathlib import Path
 
-from discussion import participants
+from discussion import Schedule, participants
 from errors import Problem
-from repositories.room_files import RoomFiles
+from repositories.room_files import RoomFiles, file_view
 
 
 def now():
@@ -17,9 +17,22 @@ def now():
 
 def message_view(row):
     data = {k: row[k] for k in ("id", "actor", "body", "created", "model", "model_source")}
+    if row["background"]:
+        data["background"] = row["background"]
     if row["input_file_ids"]:
         data["input_file_ids"] = json.loads(row["input_file_ids"])
+    if row["input_notice"]:
+        data["input_notice"] = json.loads(row["input_notice"])
     return data
+
+
+def history_item(row):
+    item = dict(row)
+    if item["input_notice"]:
+        item["input_notice"] = json.loads(item["input_notice"])
+    if item.get("input_file_ids"):
+        item["input_file_ids"] = json.loads(item["input_file_ids"])
+    return item
 
 
 class RoomRepository:
@@ -49,7 +62,8 @@ class RoomRepository:
             CREATE TABLE IF NOT EXISTS messages(
                 id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
                 actor TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL,
-                model TEXT NOT NULL DEFAULT '', model_source TEXT NOT NULL DEFAULT '', input_file_ids TEXT
+                model TEXT NOT NULL DEFAULT '', model_source TEXT NOT NULL DEFAULT '', input_file_ids TEXT,
+                input_notice TEXT, background TEXT
             );
             CREATE INDEX IF NOT EXISTS turn_messages ON messages(turn_id, id);
         """)
@@ -68,18 +82,26 @@ class RoomRepository:
             for column in ("model", "model_source"):
                 if column not in message_columns:
                     self.db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
-            if "input_file_ids" not in message_columns:
-                self.db.execute("ALTER TABLE messages ADD COLUMN input_file_ids TEXT")
+            for column in ("input_file_ids", "input_notice", "background"):
+                if column not in message_columns:
+                    self.db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
+            self.files.migrate()
             self.db.execute("UPDATE turns SET status='failed', error=? WHERE status='running'",
                             ("本地服务在答复途中退出。可以从这一位继续。",))
 
     def data_version(self):
         return self.db.execute("PRAGMA data_version").fetchone()[0]
 
-    def room_row(self, room_id):
-        row = self.db.execute("SELECT * FROM rooms WHERE id=?", (room_id,)).fetchone()
+    def room_row(self, room_id, *, include_inputs=False):
+        # Text-only rooms need no second query to resolve their input versions.
+        fields = ", EXISTS(SELECT 1 FROM room_files WHERE room_id=rooms.id) AS has_files" if include_inputs else ""
+        row = self.db.execute(f"SELECT *{fields} FROM rooms WHERE id=?", (room_id,)).fetchone()
         if row is None:
             raise Problem("找不到这场讨论。", 404, "room_not_found")
+        if include_inputs:
+            result = dict(row)
+            result["input_file_ids"] = self.files.current_ids(room_id) if result.pop("has_files") else []
+            return result
         return row
 
     def turn_row(self, turn_id):
@@ -118,20 +140,21 @@ class RoomRepository:
     def history_for(self, room_id, turn_id, independent, message_ids=None):
         # Independent speakers see identical context even across batches or retries.
         # In both modes, later questions must never leak into this turn.
-        opening = self.db.execute("SELECT id,turn_id,actor,body FROM messages WHERE turn_id=? ORDER BY id LIMIT 1",
-                                  (turn_id,)).fetchone()
+        opening = self.db.execute("""
+            SELECT id,turn_id,actor,body,background,input_notice FROM messages WHERE turn_id=? ORDER BY id LIMIT 1
+        """, (turn_id,)).fetchone()
         if message_ids is not None:
             marks = ",".join("?" for _ in message_ids)
             selected = self.db.execute(f"""
-                SELECT id,turn_id,actor,body FROM messages
+                SELECT id,turn_id,actor,body,background,input_notice,input_file_ids FROM messages
                 WHERE turn_id=? AND id>? AND id IN ({marks}) ORDER BY id
             """, (turn_id, opening["id"], *message_ids)).fetchall()
             if len(selected) != len(message_ids):
                 raise Problem("本轮核验所引用的发言不可用。")
-            return [opening, *selected]
+            return [history_item(row) for row in (opening, *selected)]
         latest = turn_id - 1 if independent else turn_id
         history = self.db.execute("""
-            SELECT m.id,m.turn_id,m.actor,m.body FROM messages m JOIN turns t ON t.id=m.turn_id
+            SELECT m.id,m.turn_id,m.actor,m.body,m.background,m.input_notice FROM messages m JOIN turns t ON t.id=m.turn_id
             WHERE t.room_id=? AND t.id<=?
               AND (t.id=? OR m.id<=(SELECT context_id FROM turns WHERE id=?))
             ORDER BY t.id DESC,m.id DESC LIMIT 150
@@ -140,7 +163,7 @@ class RoomRepository:
             history.append(opening)
         elif history[0]["turn_id"] == turn_id and history[0]["id"] != opening["id"]:
             history.insert(0, opening)
-        return history
+        return [history_item(row) for row in history]
 
     def room_history(self, room_id, limit=None, before=None):
         """Page by complete turns so a retry and its original question stay together."""
@@ -172,9 +195,11 @@ class RoomRepository:
             else:
                 where, params = "t.id IN (" + ",".join("?" for _ in ids) + ")", ids
             for row in self.db.execute(f"""
-                SELECT m.turn_id, m.id, m.actor, m.body, m.created, m.model, m.model_source, m.input_file_ids,
+                SELECT m.turn_id, m.id, m.actor, m.body, m.background, m.created, m.model, m.model_source,
+                       m.input_file_ids, m.input_notice,
                        f.id AS file_id, f.room_id, f.path, f.version, f.parent_id, f.sha256, f.size,
-                       f.message_id, author.actor AS author, author.turn_id AS source_turn, author.created AS published
+                       f.message_id, author.actor AS author, author.turn_id AS source_turn, author.created AS published,
+                       f.based_on_excerpts
                 FROM turns t JOIN messages m ON m.turn_id=t.id
                 LEFT JOIN message_files a ON a.message_id=m.id
                 LEFT JOIN room_files f ON f.id=a.file_id
@@ -187,7 +212,8 @@ class RoomRepository:
                 if row["file_id"] is not None:
                     item = {k: row[k] for k in ("room_id", "path", "version", "parent_id", "sha256", "size", "message_id")}
                     item.update(id=row["file_id"], actor=row["author"], turn_id=row["source_turn"], created=row["published"])
-                    group[-1].setdefault("files", []).append(item)
+                    item["based_on_excerpts"] = row["based_on_excerpts"]
+                    group[-1].setdefault("files", []).append(file_view(item))
         return [(row, messages[row["id"]]) for row in reversed(rows)]
 
     def running_turn(self, room_id):
@@ -255,7 +281,7 @@ class RoomRepository:
         return self.room_row(room_id)
 
     def submit(self, room_id, workspace, token, actor, text, plan, schedule, interrupt, request_hash, files=None,
-               merge=False):
+               merge=False, *, background=None):
         interrupted = []
         created = now()
         with self.db:
@@ -273,14 +299,14 @@ class RoomRepository:
                 INSERT INTO turns(token,room_id,plan,status,created,workspace,schedule,request_hash) VALUES(?,?,?,?,?,?,?,?)
             """, (token, room_id, json.dumps(plan), "queued" if schedule.actors else "done",
                   created, workspace, schedule.dump(), request_hash)).lastrowid
-            message_id = self.db.execute("INSERT INTO messages(turn_id,actor,body,created) VALUES(?,?,?,?)",
-                                         (turn_id, actor, text, created)).lastrowid
+            message_id = self.db.execute("INSERT INTO messages(turn_id,actor,body,created,background) VALUES(?,?,?,?,?)",
+                                         (turn_id, actor, text, created, background or None)).lastrowid
             if files is not None:
                 self.files.select(room_id, turn_id, message_id, files, merge)
             if merge or schedule.steps or schedule.output:
                 # A conflicting plan must roll back the whole submission, including
                 # any stops. Recheck at launch after queued predecessors finish.
-                self.files.inputs(room_id, turn_id, schedule)
+                self.files.check_pending(room_id, turn_id)
             self.db.execute("UPDATE rooms SET updated=? WHERE id=?", (created, room_id))
         return self.turn_row(turn_id), interrupted
 
@@ -296,9 +322,23 @@ class RoomRepository:
     def set_status(self, turn_id, status, error=""):
         with self.db:
             self.db.execute("UPDATE turns SET status=?,error=? WHERE id=?", (status, error, turn_id))
+            if status == "queued":
+                # Stopped and failed jobs release their output names. Reclaim
+                # them before launching a retry, while the transition can roll back.
+                turn = self.turn_row(turn_id)
+                schedule = Schedule.load(turn)
+                if schedule.steps or schedule.output:
+                    self.files.check_pending(turn["room_id"], turn_id)
 
     def start(self, turn_id, schedule):
         with self.db:
+            policy = schedule.moderation
+            if policy and policy.has_opinion is None:
+                # An old step count includes silent passes. Only a message after
+                # the opening counts. Persist the result with the resumed plan.
+                policy.has_opinion = self.db.execute(
+                    "SELECT 1 FROM messages WHERE turn_id=? ORDER BY id LIMIT 1 OFFSET 1", (turn_id,)
+                ).fetchone() is not None
             # Messages are append-only. Freeze the history boundary on first launch, after
             # preceding queued work has finished. Retries must keep the same boundary.
             self.db.execute("""
@@ -308,16 +348,20 @@ class RoomRepository:
             """, (schedule.dump(), turn_id))
 
     def finish_speaker(self, room_id, turn_id, actor, body, model, model_source, step, status, schedule, error,
-                       delivery=None, input_file_ids=()):
+                       delivery=None, input_file_ids=None, input_notice=None):
         with self.db:
             if body:
                 message_id = self.db.execute("""
-                    INSERT INTO messages(turn_id,actor,body,created,model,model_source,input_file_ids)
-                    VALUES(?,?,?,?,?,?,?)
+                    INSERT INTO messages(turn_id,actor,body,created,model,model_source,input_file_ids,input_notice)
+                    VALUES(?,?,?,?,?,?,?,?)
                 """, (turn_id, actor, body, now(), model, model_source,
-                      json.dumps(input_file_ids) if input_file_ids else None)).lastrowid
+                      json.dumps(input_file_ids) if input_file_ids is not None else None,
+                      json.dumps(input_notice, ensure_ascii=False) if input_notice else None)).lastrowid
                 if delivery:
-                    self.files.attach(room_id, message_id, [delivery])
+                    self.files.attach(room_id, message_id, [delivery], input_notice=input_notice)
+                    # A queued edit or a late retry can change the room's next inputs.
+                    # Reject the reply and its file together if they no longer fit.
+                    self.files.check_pending(room_id, turn_id)
             self.db.execute("UPDATE turns SET step=?,status=?,schedule=?,error=? WHERE id=?",
                             (step, status, schedule.dump(), error, turn_id))
             self.db.execute("UPDATE rooms SET updated=? WHERE id=?", (now(), room_id))

@@ -5,7 +5,7 @@ import re
 from importlib import import_module
 from pkgutil import iter_modules
 
-from ._base import Adapter, Capabilities
+from ._base import Adapter, Capabilities, PlainCommand
 
 
 def valid_id(key):
@@ -33,7 +33,7 @@ def load_adapters():
 
 
 ADAPTERS = load_adapters()
-PLAIN = Adapter()
+PLAIN = PlainCommand()
 
 
 def adapter_for(key, command):

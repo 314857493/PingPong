@@ -3,8 +3,9 @@
 import json
 import re
 
+from message_text import control_line
 
-CONTROL_LINE = re.compile(r"^[ \t]*\[\[PP:", re.I | re.MULTILINE)
+
 QUESTION_LIMIT = 500
 IMPACT_LIMIT = 300
 _INTENT = {"decision", "independent", "crosscheck"}
@@ -20,7 +21,7 @@ def _unique_fields(pairs):
 
 def split_signal(answer):
     """Only one standalone control line may follow the visible reply."""
-    marker = CONTROL_LINE.search(answer)
+    marker = control_line(answer)
     if not marker:
         return answer, "", {}
     # Reserve the entire suffix even if a malformed or truncated control message

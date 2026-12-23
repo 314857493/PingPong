@@ -30,8 +30,7 @@ class CodexReply(JsonReply):
                 # Never grant permission or run a tool on behalf of the server.
                 self.send({"id": event["id"], "error": {"code": -32601, "message": "Unsupported request"}})
             elif "error" in event:
-                self.error = event["error"].get("message")
-                self.interactive = False
+                self.fail(event["error"].get("message"))
             else:
                 self.acknowledge(event["id"], event["result"])
             return
@@ -41,6 +40,22 @@ class CodexReply(JsonReply):
             return
         if method in ("item/started", "item/completed"):
             item = params["item"]
+            if item["type"] == "commandExecution" and self.turn_id and params.get("turnId") == self.turn_id:
+                # Trust only the protocol's read-only classifications. Never
+                # interpret command text or stream tool output as a reply.
+                actions = item.get("commandActions")
+                readonly = isinstance(actions, list) and bool(actions) and all(
+                    isinstance(action, dict) and action.get("type") in ("read", "listFiles", "search")
+                    for action in actions)
+                if method == "item/started" and readonly and item.get("status") == "inProgress":
+                    self.tool_started(item.get("id"))
+                elif method == "item/completed":
+                    if item.get("status") == "declined":
+                        read = readonly or self.tool_active(item.get("id"))
+                        self.record_denial("read_file" if read else "command")
+                    self.tool_finished(item.get("id"), readonly and item.get("status") == "completed"
+                                       and item.get("exitCode") in (None, 0))
+                return
             if item["type"] != "agentMessage" or item.get("phase") == "commentary":
                 return
             if method == "item/started":
@@ -53,10 +68,9 @@ class CodexReply(JsonReply):
         elif method == "turn/completed" and params["turn"]["id"] == self.turn_id:
             turn = params["turn"]
             if turn["status"] == "completed":
-                self.answer = self.completed_text
+                self.finish(self.completed_text)
             else:
-                self.error = (turn.get("error") or {}).get("message") or turn["status"]
-            self.interactive = False
+                self.fail((turn.get("error") or {}).get("message") or turn["status"])
 
     def acknowledge(self, request_id, result):
         if request_id == 1:

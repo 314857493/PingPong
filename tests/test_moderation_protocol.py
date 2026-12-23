@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agents import prompt_for
+from prompts import prompt_for
 from discussion import visible_draft
 from moderation import split_signal, validate_verification
 
@@ -43,6 +43,20 @@ class ModerationProtocol(unittest.TestCase):
         for marker in ('[[PP:INTENT {"decision":true}]]', "[[PP:VERIFY " + json.dumps(CHECK, indent=1) + "]]"):
             for end in range(1, len(marker) + 1):
                 self.assertEqual(visible_draft("意见\n  " + marker[:end]), "意见")
+
+    def test_fenced_examples_are_visible_even_when_followed_by_a_real_signal(self):
+        for fence in ("~~~", "```", "````"):
+            with self.subTest(fence=fence):
+                example = f"协议示例\r\n  {fence}text\r\n[[PP:PASS]]\r\n{fence}\r\n重要结论"
+                self.assertEqual(split_signal(example), (example, "", {}))
+                self.assertEqual(visible_draft(example), example)
+                marker = "\n[[PP:ASK codex]]"
+                for length in range(len(marker) + 1):
+                    self.assertEqual(visible_draft(example + marker[:length]), example)
+                self.assertEqual(split_signal(example + marker), (example, "ask", {"target": "codex"}))
+        nested = "~~~~\n~~~\n[[PP:ASK cc]]\n~~~~\n正文"
+        self.assertEqual(split_signal(nested), (nested, "", {}))
+        self.assertEqual(visible_draft(nested), nested)
 
     def test_verification_requires_one_other_participant_and_real_evidence(self):
         def validate(**changes):
@@ -98,6 +112,19 @@ class ModeratorPrompts(unittest.TestCase):
         only_check = self.prompt("moderate", summary=False)
         self.assertIn("[[PP:PASS]]", only_check)
         self.assertNotIn("给出结论", only_check)
+
+    def test_verify_does_not_attribute_an_excerpt_to_another_revision_of_the_same_path(self):
+        notice = {"mode": "text", "denied": "read_file",
+                  "partial": [{"path": "items.py", "chars": 12345, "total_chars": 56789}]}
+        self.log[-1]["input_notice"] = notice
+        for ids, files in (([13], self.info["files"]), (None, self.info["files"]), ([14], [])):
+            with self.subTest(inputs=ids, files=files):
+                self.log[-1]["input_file_ids"] = ids
+                text = self.prompt("verify", files=files)
+                self.assertNotIn("56789", text)
+                self.assertIn('"其余节选文件数": 1', text)
+                self.assertIn("read_file", text)
+        self.assertIn("56789", self.prompt("close"))
 
     def test_verify_and_close_keep_earlier_evidence_even_for_one_prolific_speaker(self):
         for item in self.log[2:]:

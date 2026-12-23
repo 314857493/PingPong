@@ -43,6 +43,14 @@ class ModerationClient(unittest.TestCase):
                 self.assertEqual((receipt["turn_id"], receipt["speaker"], receipt["step"]), (7, "agy", 3))
                 self.assertIn("wait_for_reply", receipt["next"])
 
+    def test_partial_failure_keeps_the_active_speaker_and_wait_instructions(self):
+        for status in ("running", "queued"):
+            result = peer.result_view(dict(self.turn, status=status, speakers=["codex"], error="agy 未能答复。"))
+            self.assertEqual(result["status"], "pending")
+            self.assertEqual(result["detail"], "agy 未能答复。")
+            self.assertEqual(result["speaker"], "codex")
+            self.assertIn("wait_for_reply", result["next"])
+
     def test_legacy_turn_has_no_stage_and_uses_its_scheduled_speaker(self):
         del self.turn["speakers"]
         receipt = peer.result_view(self.turn)

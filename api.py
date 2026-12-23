@@ -13,7 +13,8 @@ PAGE_SIZE = 30
 ROOM = re.compile(r"/rooms/([0-9a-f]{16})(?:/(turns|messages|events))?")
 FILES = re.compile(r"/rooms/([0-9a-f]{16})/files(?:/([0-9]+))?")
 TURN = re.compile(r"/turns/([0-9]+)(?:/(stop|retry))?")
-TURN_FIELDS = {"message", "actor", "request_id", "room_id", "first", "target", "participants", "note", "workspace"} | FILE_FIELDS
+TURN_FIELDS = {"message", "background", "actor", "request_id", "room_id", "first", "target",
+               "participants", "note", "workspace"} | FILE_FIELDS
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,8 @@ def dispatch(rooms, method, path, query, data, web, disconnected):
                     data = {**data, "room_id": room[1]}
                 elif data.get("room_id"):
                     raise Problem("请向指定房间的 turns 接口提交追问。", 400, "room_mismatch")
+            elif "background" in data:
+                raise Problem("独立背景需要使用 /api/v1。")
             elif FILE_FIELDS.intersection(data):
                 raise Problem("文件交接需要使用 /api/v1。")
             result = rooms.submit(data, web=web)

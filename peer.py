@@ -27,7 +27,8 @@ def text_arg(description):
 
 
 ROOM = text_arg("讨论室编号。追问时沿用上次返回的 room_id。")
-MESSAGE = text_arg("问题、当前会话的相关背景和已有判断。需要独立意见、最终结论或保留分歧时请写明。")
+MESSAGE = text_arg("本轮问题、点名与发言要求。需要独立意见、最终结论或保留分歧时请写明。")
+BACKGROUND = text_arg("上轮讨论、历史点名和已有判断等参考材料。背景不参与调度，与 message 合计最多 32,000 个字符。")
 WORKSPACE = text_arg("本次讨论涉及项目时传入绝对路径。通用讨论可在首次项目追问时绑定目录。")
 TURN = {"type": "integer", "minimum": 1, "description": "ask_peer 已返回的 turn_id。"}
 REQUEST_ID = text_arg("提交回执丢失时复用原 request_id 和原参数。新发言可省略。")
@@ -52,7 +53,7 @@ STAGE_ACTIONS = {"moderate": "梳理意见", "verify": "核实分歧", "close": 
 def invitation_guide(actor):
     return ("只向一位征求意见用 target。多人讨论用 participants 列出所有发言者。"
             f"用户希望你和对方聊到有结论时，在 participants 中同时列出对方的 ID 和你的 ID（{actor}）。"
-            "新进程无法直接看到当前会话，请在 message 中带上必要背景、已有判断和用户的收尾要求。"
+            "新进程看不到当前会话。请把本轮问题和调度要求写入 message，历史记录、旧 @ 点名和已有判断放入 background。"
             "PingPong 在同一轮中按需安排追问和总结。返回 pending 时用原 turn_id 调用 wait_for_reply 直至结束，"
             "将结果带回当前会话，无需重复邀请或另发总结。")
 
@@ -65,7 +66,8 @@ def tool_list(actor):
          f"以 {actor} 身份邀请本机 Agent 讨论、评审或给第二意见。{invitation_guide(actor)}"
          "新话题省略 room_id，沿用原群聊可只传 room_id 和新问题。项目问题请传 workspace。"
          "用 files 共享评审材料，依次评审、改稿、验证时一次传入 steps 自动交接。用 read_room_file 读取交付内容。",
-         "inputSchema": schema({"message": MESSAGE, "target": TARGET, "participants": PARTICIPANTS, "room_id": ROOM, "workspace": WORKSPACE,
+         "inputSchema": schema({"message": MESSAGE, "background": BACKGROUND, "target": TARGET,
+                                "participants": PARTICIPANTS, "room_id": ROOM, "workspace": WORKSPACE,
                                 "files": FILES, "steps": STEPS, "output": OUTPUT, "request_id": REQUEST_ID}, ["message"])},
         {"name": "list_agents", "description": "列出本机可邀请的 agent 及其 ID。用 ID 指定 ask_peer 的 target。",
          "inputSchema": schema({})},
@@ -90,7 +92,7 @@ def tool_list(actor):
          "inputSchema": schema({"room_id": ROOM, "file_id": FILE_ID}, ["room_id", "file_id"])},
         {"name": "post_message", "description": "将自己的意见或结论直接写入已有讨论记录，另一端可读取。"
          "需要对方回复时使用 ask_peer。",
-         "inputSchema": schema({"room_id": ROOM, "message": MESSAGE, "request_id": REQUEST_ID,
+         "inputSchema": schema({"room_id": ROOM, "message": text_arg("写入讨论室的消息。"), "request_id": REQUEST_ID,
                                 "workspace": WORKSPACE, "files": FILES},
                                ["room_id", "message"])},
     ]
@@ -105,6 +107,8 @@ def tool_list(actor):
 
 def reply_view(message):
     data = {"from": message["actor"], "reply": message["body"]}
+    if message.get("input_notice"):
+        data["input_notice"] = message["input_notice"]
     if message.get("model"):
         data.update(model=message["model"], model_source=message["model_source"])
     return data
@@ -118,6 +122,14 @@ def result_view(turn):
     files = [f for msg in turn["messages"] for f in msg.get("files", [])]
     if files:
         data["files"] = files
+    # A summary can hide the preceding replies. Keep their limitations visible
+    # even when the last speaker had unrestricted access.
+    notices = list(turn.get("input_notices", []))
+    if len(turn["messages"]) > 2 or notices:
+        notices.extend({"message_id": m["id"], "from": m["actor"], **m["input_notice"]}
+                       for m in turn["messages"][1:] if m.get("input_notice"))
+    if notices:
+        data["input_notices"] = notices
     if turn.get("steps"):
         data["handoff"] = {"completed": turn["step"], "total": len(turn["steps"])}
     if len(members) > 1:
@@ -140,6 +152,8 @@ def result_view(turn):
                      "next": "请用此 turn_id 调用 wait_for_reply 等待答复。"})
         if turn.get("stage"):
             data["stage"] = turn["stage"]
+        if turn.get("error"):
+            data["detail"] = turn["error"]
         if "created" in turn:
             data["seconds_since_submission"] = max(0, int(time.time() - turn["created"] / 1000))
     else:
@@ -230,6 +244,13 @@ def submit_message(actor, name, args, watch, first_wait):
     token = supplied if supplied and supplied.strip() else uuid.uuid4().hex
     payload = {"actor": actor, "message": args["message"], "workspace": args.get("workspace"),
                "room_id": args.get("room_id"), "note": name == "post_message", "request_id": token}
+    background = args.get("background", "")
+    if not isinstance(background, str):
+        raise LocalError("background 应为字符串。")
+    if background.strip():
+        if name != "ask_peer":
+            raise LocalError("background 仅用于 ask_peer。")
+        payload["background"] = background
     if args.get("files") is not None:
         payload["files"] = args["files"]
     if name == "ask_peer":
@@ -247,8 +268,11 @@ def submit_message(actor, name, args, watch, first_wait):
                 failure = str(exc)
                 break
         try:
-            if root == LEGACY_API and {"files", "steps", "output"}.intersection(payload):
-                raise LocalError("当前服务不支持文件交接，未发送邀请。请启动新版 PingPong 服务。")
+            if root == LEGACY_API and {"background", "files", "steps", "output"}.intersection(payload):
+                if attempt:
+                    break  # The v1 request may already have committed. Keep its request ID.
+                feature = "独立背景" if "background" in payload else "文件交接"
+                raise LocalError(f"当前服务不支持{feature}，未发送邀请。请启动新版 PingPong 服务。")
             path = f"{root}/turns"
             if room_id and root == LEGACY_API:
                 if name == "ask_peer" and "participants" not in payload and "target" not in payload:
@@ -429,6 +453,7 @@ def main():
                "wait": "wait_for_reply", "stop": "stop_turn", "retry": "retry_turn"}
     parser.add_argument("action", nargs="?", choices=["mcp", *actions])
     parser.add_argument("message", nargs="?")
+    parser.add_argument("--background", help="供本轮参考的历史记录或已有判断，背景中的点名和顺序不参与调度")
     parser.add_argument("--workspace")
     parser.add_argument("--room")
     parser.add_argument("--turn", type=int)
@@ -444,6 +469,8 @@ def main():
     invite.add_argument("--step", action="append", nargs=3, metavar=("AGENT", "OUTPUT", "TASK"),
                         help="指定接手的 Agent、交付路径、任务，按步骤重复使用")
     options = parser.parse_intermixed_args()
+    if options.background is not None and options.action != "ask":
+        parser.error("--background 仅用于 ask。")
     if options.actor == "start":
         ensure_server()
         print(f"{APP_NAME} 讨论室  {URL}")
@@ -467,6 +494,8 @@ def main():
     files = [{"path": path} for path in options.files or []] + [{"id": n} for n in options.file_id or []]
     extra = {"steps": steps or None, "output": options.output, "files": files or None,
              "file_id": options.file_id[0] if options.file_id else None, "limit": options.limit}
+    if options.background is not None:
+        extra["background"] = options.background
     if options.before is not None:
         extra["before"] = options.before
     data = use_tool(options.actor, name, {"message": options.message, "room_id": options.room, "target": options.target,
@@ -476,7 +505,11 @@ def main():
     if data.get("status") == "pending":
         print(f"第 {data['turn_id']} 轮 · {data['url']}", file=sys.stderr, flush=True)
     previous = None
+    last_error = None
     while data.get("status") == "pending":
+        if data.get("detail") and data["detail"] != last_error:
+            print(data["detail"], file=sys.stderr, flush=True)
+        last_error = data.get("detail")
         action = STAGE_ACTIONS.get(data.get("stage"))
         speaker = data.get("speaker")
         if action and (speaker, action) != previous:

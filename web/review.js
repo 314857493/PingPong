@@ -1,28 +1,51 @@
 "use strict";
 
-class FileDraft {
-  constructor(original) {
-    this.initial = original.replace(/\r\n?/g, "\n");
-    this.crlf = original.includes("\r\n");
-    this.update(this.initial);
-  }
-  update(value) {
-    this.value = value;
-    this.request = this.snapshot = null;
-  }
-  get changed() { return this.value !== this.initial; }
-  get content() { return this.crlf ? this.value.replace(/\n/g, "\r\n") : this.value; }
+function fileReferences(turn, message, catalog) {
+  const opening = message === turn.messages[0];
+  const ids = message.input_file_ids ?? (opening && !message.files ? turn.messages[1]?.input_file_ids : null);
+  // An explicit [] is a real input selection. Only pre-versioning replies
+  // without any selection metadata may fall back to earlier attachments.
+  const inputs = ids != null ? ids.map(id => catalog.get(id)).filter(Boolean) :
+    turn.messages.filter(m => m.id < message.id).flatMap(m => m.files || []);
+  return new Map([...(message.files || []), ...inputs].map(file => [file.path, file]));
+}
 
-  // A pending upload follows the editor. Published versions stay pinned until
-  // the user saves a new revision. Keep the snapshot stable across retries.
-  attachment(file) {
-    if (!file.local || !this.changed) return file;
-    if (!this.snapshot) {
-      const content = this.content;
-      this.snapshot = {...file, content, size: new TextEncoder().encode(content).length};
-    }
-    return this.snapshot;
+// File metadata identifies the original publication, not later reuses.
+// Keep the exact occurrence for navigation without mutating that metadata.
+function fileOccurrence(turn, message, file) {
+  const source = turn.messages.find(m => m.id <= message.id && m.files?.some(f => f.id === file.id));
+  const origin = {id: file.id, turn_id: turn.id, message_id: source?.id ?? turn.messages[0].id};
+  // Several agents may receive the same version with different access.
+  if (message.id > origin.message_id && message.input_file_ids?.includes(file.id)) origin.reader_id = message.id;
+  return origin;
+}
+
+function nextDelivery(turn, origin) {
+  return turn?.messages.find(m => m.id > origin.message_id &&
+    (origin.reader_id == null || origin.reader_id === m.id) &&
+    (m.input_file_ids?.includes(origin.id) || (turn.steps && m.input_file_ids == null)));
+}
+
+function inputStatus(notice, path) {
+  if (!notice) return "";
+  const {denied, mode, partial = []} = notice;
+  const reason = denied === "read_file" ? "文件读取受限" : denied === "command" ? "命令执行受限" :
+    denied ? "工具调用受限" : "";
+  if (path !== undefined) {
+    const excerpt = partial.find(item => item.path === path);
+    if (excerpt) return excerpt.chars ? "仅收到节选" : "未收到正文";
+    return mode === "text" ? "已收到全文" : reason;
   }
+  const scope = partial.length ? partial.length + " 个文件仅提供节选" : mode === "text" ? "已提供完整文本" : "";
+  return [reason, scope].filter(Boolean).join(" · ");
+}
+
+function revisionBase(file, catalog, paths) {
+  // Older parallel reports may point to the previous summary instead of the
+  // reviewer's own report. Keep real same-path pins, even across skipped versions.
+  const parent = catalog.get(file.parent_id);
+  if (file.parent_id && (!parent || parent.path === file.path)) return parent;
+  return paths.get(file.path)?.find(v => v.version === file.version - 1);
 }
 
 // Published revisions are immutable. Uploads and unsaved edits stay in this tab,
@@ -31,10 +54,19 @@ function createRoomFiles() {
   const pane = $("#files"), toggle = $("#toggle"), viewer = $("#files .viewer");
   const contents = $("#contents"), editor = $("#editor"), upload = $("#upload");
   const compact = matchMedia("(max-width: 840px)");
-  const pending = new Map(), edits = new Map(), bodies = new Map();
+  const bodies = new Map();
   const maxBytes = 1024 * 1024;
-  let room, current, parent, mode, pin, timer, renderId = 0, focusOrigin, scrollPreview;
+  let room, current, parent, mode, pin, timer, renderId = 0, focusOrigin, scrollPreview, occurrence;
   const displayed = () => mode === "base" ? parent : current;
+  const turnById = id => timeline?.turns.get(id) || room.history.get(id);
+  function originOf(file) {
+    if (!occurrence) return file;
+    if (occurrence.id === file.id) return occurrence;
+    // The original side of a diff may itself be a reused input.
+    const turn = turnById(occurrence.turn_id);
+    const reply = turn?.messages.find(m => m.id === occurrence.message_id);
+    return reply?.input_file_ids?.includes(file.id) ? fileOccurrence(turn, reply, file) : file;
+  }
   const key = file => file.room_id + "/" + file.id;
   const version = file => file.local ? "待发送" : "v" + file.version;
   const label = file => file.path + " · " + version(file);
@@ -53,17 +85,23 @@ function createRoomFiles() {
     $("#notify").textContent = message;
     timer = setTimeout(() => { $("#notify").textContent = ""; }, 3200);
   }
-  function enter(id) {
-    const staged = pending.get(id) || new Map();
-    pending.set(id, staged);
-    room = {id, staged, catalog: new Map(), paths: new Map(), counts: new Map(), history: new Map(), enabled: false,
-            reading: false, manual: false, dismissed: false};
-    current = parent = focusOrigin = null;
+  function enter(id, selection) {
+    room = {id, selection, syncedTurn: 0, syncedIds: [], receipts: new Map(),
+            catalog: new Map(), paths: new Map(), counts: new Map(), history: new Map(),
+            enabled: false, manual: false, dismissed: false};
+    current = parent = focusOrigin = occurrence = null;
     toggle.hidden = $("#attach").hidden = true;
     $("#notify").textContent = "";
     display(false);
     drawRefs();
     showList();
+  }
+  function resume(selection) {
+    room.selection = selection;
+    drawRefs();
+    if (current?.local) current = null;
+    if (!pane.hidden && current && mode === "edit") openFile(current, {view: "edit", origin: occurrence});
+    else refresh();
   }
   function display(open) {
     const follow = nearEnd();
@@ -96,19 +134,18 @@ function createRoomFiles() {
     room.paths.set(item.path, versions);
     return true;
   }
-  function latest(path) {
-    return room.paths.get(path)?.reduce((best, item) => newer(item, best) > 0 ? item : best);
+  function latest(path, state = room) {
+    return state.paths.get(path)?.reduce((best, item) => newer(item, best) > 0 ? item : best);
   }
   function heads() {
     const files = new Map();
     for (const path of room.paths.keys()) files.set(path, latest(path));
-    for (const item of room.staged.values()) if (item.local) files.set(item.path, item);
+    for (const item of room.selection.staged.values()) if (item.local) files.set(item.path, item);
     return [...files.values()].sort((a, b) => (room.paths.get(a.path)?.[0].id ?? Infinity) -
                                              (room.paths.get(b.path)?.[0].id ?? Infinity));
   }
   function baseOf(file) {
-    if (file.parent_id) return room.catalog.get(file.parent_id);
-    return room.paths.get(file.path)?.find(v => v.version === file.version - 1);
+    return revisionBase(file, room.catalog, room.paths);
   }
   async function content(file) {
     if (file.local) return file.content;
@@ -133,13 +170,13 @@ function createRoomFiles() {
     if (!room.manual || !current) {
       const changed = best !== current || parent !== baseOf(best);
       if (!room.dismissed && (!compact.matches || !pane.hidden) && (changed || pane.hidden)) {
-        openFile(best, null, null, false);
+        openFile(best, {manual: false});
         return;
       }
     }
     showList();
     if (!pane.hidden && current && mode !== "edit") {
-      if (baseOf(current) !== parent) openFile(current, mode, pin, room.manual);
+      if (baseOf(current) !== parent) openFile(current, {view: mode, range: pin, manual: room.manual, origin: occurrence});
       else { showHeader(); showFooter(); }
     }
   }
@@ -153,6 +190,7 @@ function createRoomFiles() {
         before = page.next_before ? "&before=" + page.next_before : "";
       } while (before);
       refresh();
+      if (changed) drawRefs();
       if (changed && timeline?.room?.id === room.id) {
         timeline.nodes.clear();
         renderTimeline();
@@ -167,42 +205,86 @@ function createRoomFiles() {
     if (!enabled) return;
     let changed = false;
     for (const turn of data?.turns || []) {
+      room.syncedTurn = Math.max(room.syncedTurn, turn.id);
       const first = turn.messages[0];
-      if (turn.messages[1]?.input_file_ids && !first.files && !snapshot) timeline.nodes.delete(first.id);
+      if (turn.messages[1]?.input_file_ids?.length && !first.files && !snapshot) timeline.nodes.delete(first.id);
       for (const m of turn.messages) {
         for (const file of m.files || []) changed = remember(file) || changed;
       }
     }
+    // Every event, including an older turn's retry, carries the room's current
+    // selection. Retire only the POSTs that this stream has caught up with.
+    const {receipts, syncedIds} = room, ids = data?.input_file_ids || [];
+    const pending = receipts.size;
+    for (const id of receipts.keys()) if (id <= room.syncedTurn) receipts.delete(id);
+    room.syncedIds = ids;
+    if (changed || pending !== receipts.size || ids.length !== syncedIds.length ||
+        ids.some((id, i) => syncedIds[i] !== id)) drawRefs();
     if (snapshot && data) loadCatalog(room);
     else if (changed || (snapshot && !data)) refresh();
     else if (!pane.hidden && current && mode !== "edit") showFooter();
   }
 
-  function fileRef(file, arrow = true) {
-    const pill = button("查看 " + label(file), () => openFile(file), "ref");
-    pill.append(icon(kind(file.path)), element("span", "", file.path), element("small", "", version(file)));
+  function excerptSource(file) {
+    const source = file.local ? room.catalog.get(file.parent_id) : file;
+    if (!source) return null;
+    const author = turnById(source.turn_id)?.messages.find(m => m.id === source.message_id);
+    if (!source.based_on_excerpts && !author?.input_notice?.partial?.length) return null;
+    return !file.local || serializeFile(room.selection.attachment(file)).id === source.id ? source : null;
+  }
+  function fileRef(file, arrow = true, origin = null) {
+    const pill = button("查看 " + label(file), () => openFile(file, {origin}), "ref");
+    const warning = excerptSource(file) ? " · 基于节选" : "";
+    if (warning) pill.setAttribute("aria-label", pill.title + warning);
+    pill.append(icon(kind(file.path)), element("span", "", file.path), element("small", "", version(file) + warning));
     if (arrow) pill.append(icon("out"));
     return pill;
+  }
+  function inputNotice(turn, entry, message) {
+    const {partial = []} = entry;
+    const heading = message ? "" : "第 " + entry.step + " 步 · " + agentName(entry.from) + " · ";
+    const summary = heading + inputStatus(entry);
+    if (!partial.length) return element("div", "input-notice", summary);
+    const notice = element("details", "input-notice");
+    notice.open = partial.length === 1;
+    notice.append(element("summary", "", summary));
+    const list = element("ul");
+    const files = (message || entry).input_file_ids?.map(id => room.catalog.get(id)) || [];
+    for (const {path, chars, total_chars} of partial) {
+      const row = element("li"), file = files.find(f => f?.path === path);
+      // Never use a report or a later revision as the source for an excerpt.
+      if (file) {
+        const origin = message ? fileOccurrence(turn, message, file) :
+          {id: file.id, turn_id: turn.id, notice_step: entry.step};
+        row.append(button("查看完整原文 " + label(file), () => openFile(file, {view: "full", origin}),
+                          "anchor", label(file) + " 全文"));
+      } else row.append(element("span", "", path));
+      const range = chars ? "前 " + chars.toLocaleString("zh-CN") + " 个字符" : "未提供正文";
+      row.append(element("span", "", range + "，共 " + total_chars.toLocaleString("zh-CN") + " 个字符"));
+      list.append(row);
+    }
+    notice.append(list);
+    return notice;
+  }
+  function turnNotices(column, turn) {
+    if (!turn.input_notices?.length) return;
+    const row = element("div", "turn-notices");
+    for (const entry of turn.input_notices) row.append(inputNotice(turn, entry));
+    column.append(row);
   }
   function decorate(column, message, turn) {
     if (!room.enabled) return;
     if (message.files?.length) {
       const row = element("div", "refs");
-      for (const file of message.files) row.append(fileRef(room.catalog.get(file.id) || file));
+      for (const file of message.files) {
+        row.append(fileRef(room.catalog.get(file.id) || file, true, fileOccurrence(turn, message, file)));
+      }
       column.append(row);
     }
-    const opening = message === turn.messages[0];
-    const ids = opening && !message.files ? turn.messages[1]?.input_file_ids : message.input_file_ids;
-    const inputs = (ids || []).map(id => room.catalog.get(id)).filter(Boolean);
-    // Older transcripts lacked input IDs. Only use files already attached to
-    // this turn, so an unrelated current revision never rewrites an old link.
-    if (!ids && !opening) {
-      for (const prior of turn?.messages || []) {
-        if (prior.id >= message.id) break;
-        inputs.push(...(prior.files || []));
-      }
+    const refs = fileReferences(turn, message, room.catalog);
+    if (message.input_notice) {
+      column.querySelector(".message-body").before(inputNotice(turn, message.input_notice, message));
     }
-    const refs = new Map([...(message.files || []), ...inputs].map(file => [file.path, file]));
     if (!refs.size) return;
     const paths = [...refs.keys()].filter(p => message.body.includes(p)).sort((a, b) => b.length - a.length);
     if (!paths.length) return;
@@ -216,11 +298,17 @@ function createRoomFiles() {
       let offset = 0;
       const fragment = document.createDocumentFragment();
       for (const hit of node.data.matchAll(pattern)) {
-        const file = hit[2] ? room.paths.get(hit[1])?.find(f => f.version === Number(hit[2])) : refs.get(hit[1]);
+        let file = refs.get(hit[1]);
+        // A same-path edit can name both its input and its output. Later
+        // revisions from the room catalog never change historical citations.
+        if (hit[2] && file?.version !== Number(hit[2])) {
+          file = message.files?.find(f => f.path === hit[1] && f.version === Number(hit[2]));
+        }
         if (!file || (!hit[3] && !hit[2] && !hit[1].includes("."))) continue;
         const line = Number(hit[3]), range = line ? [line, Number(hit[4]) || line] : null;
         const title = line ? "查看 " + file.path + " 第 " + line + " 行" : "查看 " + label(file);
-        const link = button(title, () => openFile(file, line ? "full" : null, range), "anchor", hit[0]);
+        const origin = fileOccurrence(turn, message, file);
+        const link = button(title, () => openFile(file, {view: line ? "full" : null, range, origin}), "anchor", hit[0]);
         fragment.append(node.data.slice(offset, hit.index), link);
         offset = hit.index + hit[0].length;
       }
@@ -254,12 +342,12 @@ function createRoomFiles() {
     const shown = displayed();
     $("#filepath").textContent = $("#filepath").title = shown.path;
     const group = $("#version"), versions = [...(room.paths.get(shown.path) || [])];
-    const pendingFile = room.staged.get(shown.path);
+    const pendingFile = room.selection.staged.get(shown.path);
     if (pendingFile?.local) versions.push(pendingFile);
     const index = versions.findIndex(v => v.id === shown.id);
     function arrow(delta) {
       const file = versions[index + delta];
-      const b = button(delta < 0 ? "上一版" : "下一版", () => openFile(file, mode === "base" ? "full" : null));
+      const b = button(delta < 0 ? "上一版" : "下一版", () => openFile(file, {view: mode === "base" ? "full" : null}));
       const mark = icon("next");
       if (delta < 0) mark.classList.add("prev");
       b.append(mark);
@@ -277,7 +365,7 @@ function createRoomFiles() {
       const modes = parent ? [["diff", "差异"], ["base", "原文"], ["full", "修改后"]] : [["full", "预览"]];
       for (const [view, name] of modes) {
         const b = button(name, () => {
-          openFile(current, view);
+          openFile(current, {view, origin: occurrence});
           tabs.querySelector('[aria-pressed="true"]')?.focus({preventScroll: true});
         }, "", name);
         b.setAttribute("aria-pressed", String(mode === view));
@@ -293,19 +381,32 @@ function createRoomFiles() {
     const file = displayed(), footer = $("#foot"), info = element("span", "info");
     footer.replaceChildren(info);
     if (!file) return;
+    const source = excerptSource(file);
     if (file.local) {
       info.append(icon("clip"), "待发送", " · " + file.size.toLocaleString("zh-CN") + " 字节");
+      if (source) info.append(element("span", "receipt", agentName(source.actor) + " 基于节选发布"));
       return;
     }
-    info.append(avatar(file.actor), agentName(file.actor) + " 发布");
-    const turn = timeline?.turns.get(file.turn_id) || room.history.get(file.turn_id);
-    const next = turn?.messages.find(m => m.id > file.message_id &&
-      (m.input_file_ids?.includes(file.id) || (turn.steps && !m.input_file_ids)));
-    if (extra) info.append(" · " + extra);
+    info.append(avatar(file.actor), source ?
+      element("span", "receipt", agentName(file.actor) + " 基于节选发布") : agentName(file.actor) + " 发布");
+    const origin = originOf(file);
+    const turn = turnById(origin.turn_id);
+    if (origin.notice_step) {
+      const entry = turn?.input_notices?.find(item => item.step === origin.notice_step && item.input_file_ids?.includes(file.id));
+      if (entry) info.append(icon("next"), avatar(entry.from),
+        element("span", "receipt", agentName(entry.from) + " " + inputStatus(entry, file.path)));
+      return;
+    }
+    const next = nextDelivery(turn, origin);
+    const status = inputStatus(next?.input_notice, file.path);
+    if (extra && !status) info.append(" · " + extra);
     else if (next) {
-      info.append(icon("next"), avatar(next.actor), agentName(next.actor) + " 已接收");
+      info.append(icon("next"), avatar(next.actor),
+                  element("span", status ? "receipt" : "", agentName(next.actor) + " " + (status || "已接收")));
       if (next.files?.length) {
-        const follow = button("查看下一份交付", () => openFile(next.files[0]), "follow", "下一份");
+        const target = next.files[0];
+        const follow = button("查看下一份交付", () =>
+          openFile(target, {origin: fileOccurrence(turn, next, target)}), "follow", "下一份");
         follow.append(icon("next"));
         footer.append(follow);
       }
@@ -313,7 +414,8 @@ function createRoomFiles() {
       info.append(icon("check"), "交接完成");
       const source = turn.messages[0].files?.[0];
       if (source && source.id !== file.id) {
-        footer.append(button("回到原稿", () => openFile(source), "follow", "回到原稿"));
+        footer.append(button("回到原稿", () =>
+          openFile(source, {origin: fileOccurrence(turn, turn.messages[0], source)}), "follow", "回到原稿"));
       }
     }
   }
@@ -323,7 +425,7 @@ function createRoomFiles() {
     $("#cite").setAttribute("aria-label", text);
     $("#cite").replaceChildren(icon("quote"), text);
   }
-  async function openFile(file, view, range, manual = true) {
+  async function openFile(file, {view, range, manual = true, origin = null} = {}) {
     const token = ++renderId;
     room.manual = manual;
     room.dismissed = false;
@@ -333,11 +435,13 @@ function createRoomFiles() {
       if (compact.matches) $("#files h2").focus();
     }
     current = file && (room.catalog.get(file.id) || file);
+    occurrence = origin;
     parent = current && baseOf(current);
     showList();
     if (!current) return;
     pin = range || null;
-    mode = view || (edits.has(key(current)) ? "edit" : parent ? "diff" : "full");
+    const unchanged = current.local && current.content === current.parentContent;
+    mode = view || (room.selection.edits.has(current.id) ? "edit" : parent && !unchanged ? "diff" : "full");
     if (!parent && (mode === "base" || mode === "diff")) mode = "full";
     showHeader();
     showFooter();
@@ -351,18 +455,20 @@ function createRoomFiles() {
       const target = displayed();
       const [text, base] = await Promise.all([content(target), mode === "diff" ? content(parent) : null]);
       if (token !== renderId) return;
-      if (mode === "edit") startEditing(current, text);
-      else renderPreview(text, base);
-      if (mode !== "edit" && target.turn_id && !timeline?.turns.has(target.turn_id) &&
-          !room.history.has(target.turn_id)) {
-        const turn = await api(apiRoot + "/turns/" + target.turn_id).catch(() => null);
-        if (token !== renderId || turn?.room_id !== room.id) return;
+      if (mode === "edit") return startEditing(current, text);
+      renderPreview(text, base);
+      // A reused report has separate publication and handoff histories.
+      for (const turnId of new Set([originOf(target).turn_id, target.turn_id])) {
+        if (!turnId || turnById(turnId)) continue;
+        const turn = await api(apiRoot + "/turns/" + turnId).catch(() => null);
+        if (token !== renderId) return;
+        if (turn?.room_id !== room.id) continue;
         room.history.set(turn.id, turn);
         showFooter();
       }
     } catch (error) {
       if (token !== renderId) return;
-      const retry = button("重新加载文件", () => openFile(file, view, range), "load-again", "重新加载");
+      const retry = button("重新加载文件", () => openFile(file, {view, range, manual, origin}), "load-again", "重新加载");
       contents.hidden = false;
       editor.hidden = true;
       contents.replaceChildren(element("p", "file-error", error.message), retry);
@@ -424,8 +530,8 @@ function createRoomFiles() {
         const number = (n, isBase) => {
           if (!n) return element("span", "num");
           const b = button((isBase ? "原文" : "") + "第 " + n + " 行", event => {
-            if (isBase) openFile(parent, "full", [n, n]);
-            else if (diff || mode === "base") openFile(displayed(), "full", [n, n]);
+            if (isBase) openFile(parent, {view: "full", range: [n, n], origin: originOf(parent)});
+            else if (diff || mode === "base") openFile(displayed(), {view: "full", range: [n, n], origin: occurrence});
             else {
               const other = event.shiftKey && pin ? pin[0] : n;
               pin = [Math.min(n, other), Math.max(n, other)];
@@ -462,32 +568,50 @@ function createRoomFiles() {
   contents.addEventListener("scroll", () => scrollPreview?.());
   new ResizeObserver(() => scrollPreview?.()).observe(contents);
 
-  function attachment(file) {
-    return edits.get(key(file))?.attachment(file) || file;
-  }
-  function attachments(staged = room.staged) {
-    const files = [...staged.values()].map(attachment);
+  function valid(files, report = notify) {
     if (files.some(file => file.size > maxBytes)) {
-      notify("单个文件不能超过 1 MiB");
-      return null;
+      report("单个文件不能超过 1 MiB");
+      return false;
     }
     if (files.length > 64 || files.reduce((total, file) => total + file.size, 0) > 8 * maxBytes) {
-      notify("每次最多添加 64 个文件，合计 8 MiB。");
-      return null;
+      report("每次最多添加 64 个文件，合计 8 MiB。");
+      return false;
     }
-    return files;
+    return true;
+  }
+  function prepare(sharing) {
+    const plan = room.selection.prepare(sharing);
+    return valid(plan.items) ? {...plan, selection: room.selection} : null;
+  }
+  function published(turn, saved, append) {
+    for (const file of saved) remember(file);
+    if (turn.id > room.syncedTurn) room.receipts.set(turn.id, {saved, append});
+  }
+  function inheritedIds() {
+    const {syncedIds, receipts, catalog} = room;
+    if (!receipts.size) return syncedIds;
+    // Saves and shares can finish in either order. Replay them by turn, keeping
+    // unknown IDs distinct until the catalog supplies their paths.
+    const ids = new Map(syncedIds.map(id => [catalog.get(id)?.path ?? id, id]));
+    for (const id of [...receipts.keys()].sort((a, b) => a - b)) {
+      const {saved, append} = receipts.get(id);
+      if (!append) ids.clear();
+      for (const file of saved) ids.set(file.path, file.id);
+    }
+    return [...ids.values()];
   }
   function startEditing(file, original) {
-    const id = key(file);
+    const {selection} = room, {edits} = selection, id = file.id;
     const draft = edits.get(id) || new FileDraft(original);
     const footer = $("#foot");
     const cancel = button("取消编辑", () => {
       edits.delete(id);
-      openFile(file, "full");
+      if (file.local) drawRefs();
+      openFile(file, {view: "full", origin: occurrence});
     }, "", "取消");
     const save = button(file.local ? "更新附件" : "保存新版本", async () => {
       if (file.local) {
-        const copy = attachment(file);
+        const copy = selection.attachment(file);
         if (!stage(copy)) return;
         edits.delete(id);
         openFile(copy);
@@ -497,7 +621,7 @@ function createRoomFiles() {
       if (new TextEncoder().encode(text).length > maxBytes) return notify("单个文件不能超过 1 MiB");
       // Navigating away and back rebuilds the room and editor while this POST
       // may still be running. Match the revision, not the old DOM or file object.
-      const editing = () => current && key(current) === id && mode === "edit";
+      const editing = () => room.selection === selection && current?.id === id && mode === "edit";
       draft.request ||= crypto.randomUUID();
       draft.saving = true;
       update();
@@ -509,7 +633,8 @@ function createRoomFiles() {
         edits.delete(id);
         if (file.room_id !== room.id) return;
         const revision = result.messages[0].files[0];
-        remember(revision);
+        published(result, [revision], true);
+        drawRefs();
         if (editing() && !pane.hidden) openFile(revision);
         else {
           if (editing()) current = revision;
@@ -522,7 +647,7 @@ function createRoomFiles() {
         draft.saving = false;
         if (!pane.hidden && editing()) {
           if (save.isConnected) update();
-          else openFile(current, "edit");
+          else openFile(current, {view: "edit", origin: occurrence});
         }
       }
     }, "save-revision", file.local ? "更新附件" : "保存新版本");
@@ -532,9 +657,11 @@ function createRoomFiles() {
     }
     editor.value = draft.value;
     editor.oninput = () => {
+      const priorSource = file.local && excerptSource(file);
       draft.update(editor.value);
       if (draft.changed) edits.set(id, draft);
       else edits.delete(id);
+      if (file.local && excerptSource(file) !== priorSource) drawRefs();
       update();
     };
     footer.replaceChildren(element("span", "info", file.local ? file.path : "基于 " + version(file) + " 编辑"), cancel, save);
@@ -545,104 +672,125 @@ function createRoomFiles() {
   function drawRefs() {
     const refs = $("#refs");
     refs.replaceChildren();
-    for (const file of room.staged.values()) {
-      const wrap = element("span", "attachment");
-      const remove = button("移除引用 " + label(file), () => {
-        room.staged.delete(file.path);
-        if (file.local) {
-          edits.delete(key(file));
-          if (current === file) {
-            current = null;
-            if (!pane.hidden) {
-              const next = latest(file.path) || heads()[0];
-              if (next) openFile(next);
-              else close(false);
-            }
-          }
+    const {selection} = room, inputIds = inheritedIds();
+    if (selection.notice) {
+      notify(selection.notice);
+      selection.notice = "";
+    }
+    const inherited = inputIds.map(id => room.catalog.get(id)).filter(Boolean);
+    const files = selection.files(inherited);
+    const count = selection.inherits ? inputIds.length : files.length;
+    const waiting = files.length < count;
+    const grouped = waiting || count > (selection.inherits ? 1 : 3);
+    if (!grouped) room.expanded = false;
+    function remove(items, all) {
+      if (all) selection.clear();
+      else selection.remove(items[0], inherited);
+      if (current?.local && items.includes(current)) {
+        const next = latest(current.path) || heads()[0];
+        current = null;
+        if (!pane.hidden) {
+          if (next) openFile(next);
+          else close(false);
         }
-        drawRefs();
-        showList();
-        input.focus();
-      }, "icon-button");
-      remove.append(icon("x"));
-      wrap.append(fileRef(file, false), remove);
+      }
+      drawRefs();
+      showList();
+      input.focus();
+    }
+    function chip(content, title, items, all = false) {
+      const wrap = element("span", "attachment");
+      const clear = button(title, () => remove(items, all), "icon-button");
+      clear.append(icon("x"));
+      wrap.append(content, clear);
       refs.append(wrap);
+    }
+    if (!count && !selection.inherits && inputIds.length) {
+      refs.append(element("span", "selection-note", "本轮不带文件"), button("恢复沿用文件", () => {
+        selection.kept = null;
+        drawRefs();
+      }, "restore-files", "恢复沿用"));
+    } else if (grouped) {
+      const caption = (selection.inherits ? "沿用 " : "已选 ") + count + " 个文件";
+      const expand = button(caption, () => {
+        room.expanded = !room.expanded;
+        drawRefs();
+        refs.querySelector("[aria-expanded]")?.focus({preventScroll: true});
+      }, "ref file-group", caption);
+      expand.disabled = waiting;
+      expand.setAttribute("aria-expanded", String(!waiting && Boolean(room.expanded)));
+      expand.append(icon("down"));
+      chip(expand, "移除全部引用", files, true);
+    }
+    if (!grouped || (!waiting && room.expanded)) {
+      for (const file of files) {
+        const pill = fileRef(file, false);
+        if (selection.inherits && !grouped) pill.prepend(element("small", "", "沿用"));
+        chip(pill, "移除引用 " + label(file), [file]);
+      }
     }
     updateInput();
     positionMenus();
   }
-  function stage(item) {
-    const previous = room.staged.get(item.path);
+  function stage(item, selection = room.selection, report = notify) {
+    const previous = selection.staged.get(item.path);
     if (previous && previous.id !== item.id) {
-      notify("已附上 " + label(previous) + "，同一路径一次只能发送一个版本。");
+      report("已附上 " + label(previous) + "，同一路径一次只能发送一个版本。");
       return false;
     }
-    if (!attachments(new Map(room.staged).set(item.path, item))) return false;
-    room.staged.set(item.path, item);
+    if (!selection.stage(item, files => valid(files, report))) return false;
+    if (selection !== room.selection) return true;
     drawRefs();
     showList();
     showError("");
     return true;
   }
   async function readFiles(files) {
-    if (!room.enabled || !files.length || room.reading) return;
-    const state = room;
-    room.reading = true;
+    // A sidebar visit can hide this draft while the browser is reading it.
+    // Finish against its own selection and never repaint another room.
+    const state = room, {selection} = state;
+    if (!room.enabled || !files.length || selection.reading) return;
+    function report(message) {
+      if (selection === room.selection) notify(message);
+      else selection.notice = message;
+    }
+    selection.reading = true;
     updateInput();
     let last;
     try {
       for (const file of files) {
-        if (state !== room) return;
         const path = file.name.normalize("NFC");
         try {
           if (file.size > maxBytes) throw new Error("文件超过 1 MiB");
           const bytes = await file.arrayBuffer();
-          if (state !== room) return;
           const text = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(bytes);
           if (text.includes("\x00")) throw new Error("请选择 UTF-8 文本文件");
-          const previous = latest(path);
+          const previous = latest(path, selection === room.selection ? room : state);
           const same = previous && previous.size === file.size && await content(previous) === text;
-          if (state !== room) return;
-          const item = same ? previous : {local: true, room_id: state.id, id: crypto.randomUUID(),
-            path, size: file.size, actor: "you", parent_id: previous?.id, content: text};
-          if (stage(item)) last = item;
+          const item = {local: true, id: crypto.randomUUID(), path, size: file.size, actor: "you",
+            parent_id: previous?.id, parentContent: same ? text : undefined, content: text};
+          if (stage(item, selection, report)) last = item;
         } catch (error) {
-          if (state === room) notify(path + " · " + (error instanceof TypeError ? "请选择 UTF-8 文本文件" : error.message));
+          report(path + " · " + (error instanceof TypeError ? "请选择 UTF-8 文本文件" : error.message));
         }
       }
-      if (last && room === state && (!compact.matches || !pane.hidden)) openFile(last);
+      if (last && room.selection === selection && (!compact.matches || !pane.hidden)) openFile(last);
     } finally {
-      state.reading = false;
-      if (state === room) updateInput();
+      selection.reading = false;
+      if (selection === room.selection) updateInput();
     }
   }
-  function serialize(item) {
-    if (!item.local) return {id: item.id};
-    const data = {path: item.path, content: item.content};
-    if (item.parent_id) data.parent_id = item.parent_id;
-    return data;
-  }
-  function sent(source, turn, items) {
-    const staged = pending.get(source);
-    let replacePreview = false;
-    for (const item of items) {
-      const file = staged?.get(item.path);
-      // An edit made while the POST was in flight belongs to the next message.
-      if (!file || attachment(file) !== item) continue;
-      if (file.local) {
-        edits.delete(key(file));
-        if (current === file) replacePreview = true;
-      }
-      staged.delete(item.path);
-    }
-    if (room.id !== source || !items.length) return;
+  function sent(source, turn, plan) {
+    const {selection} = plan;
+    const saved = turn.messages[0].files || [];
+    selection.sent(plan, saved);
+    if (room.selection !== selection || (!plan.fields.files && !plan.fields.note)) return;
+    if (turn.room_id === source) published(turn, saved, plan.fields.note);
     drawRefs();
     if (turn.room_id !== source) return;
-    const saved = turn.messages[0].files;
-    for (const file of saved) remember(file);
-    if (replacePreview) {
+    if (current?.local && !selection.staged.has(current.path)) {
       const published = saved.find(f => f.path === current.path);
-      if (!pane.hidden) openFile(published, null, null, false);
+      if (!pane.hidden) openFile(published, {manual: false});
       else current = published;
     }
     showList();
@@ -651,10 +799,10 @@ function createRoomFiles() {
   toggle.onclick = () => {
     if (!pane.hidden) { close(); return; }
     const files = heads();
-    openFile(current || files.find(f => baseOf(f)) || files[0]);
+    openFile(current || files.find(f => baseOf(f)) || files[0], {origin: occurrence});
   };
   $("#dismiss").onclick = () => close();
-  $("#edit").onclick = () => openFile(displayed(), "edit");
+  $("#edit").onclick = () => openFile(displayed(), {view: "edit", origin: occurrence});
   $("#cite").onclick = () => {
     const file = displayed();
     if (!stage(file)) return;
@@ -706,9 +854,9 @@ function createRoomFiles() {
   compact.addEventListener("change", () => {
     if (!room.enabled) return;
     if (compact.matches && !pane.hidden && mode !== "edit") display(false);
-    else if (!compact.matches && pane.hidden && !room.dismissed && heads().length) openFile(current || heads()[0]);
+    else if (!compact.matches && pane.hidden && !room.dismissed && heads().length) openFile(current || heads()[0], {origin: occurrence});
     $("#chat").inert = !pane.hidden && compact.matches;
   });
-  return {enter, sync, decorate, serialize, sent, enabled: () => room.enabled, reading: () => room.reading,
-          hasFiles: () => room.staged.size > 0, attachments};
+  return {enter, resume, sync, decorate, turnNotices, sent, prepare, enabled: () => room.enabled, reading: () => room.selection.reading,
+          hasFiles: () => room.selection.staged.size > 0};
 }

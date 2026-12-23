@@ -19,6 +19,7 @@ from rooms import Problem, Rooms
 
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+          "/drafts.js": ("drafts.js", "text/javascript"),
           "/review.js": ("review.js", "text/javascript"), "/diff.js": ("diff.js", "text/javascript"),
           "/review.css": ("review.css", "text/css"),
           "/style.css": ("style.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml")}

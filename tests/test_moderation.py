@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import peer
 import rooms
+from adapters import PLAIN, Capabilities
 
 
 QUESTION = "边界正好等于 20 时还有下一页吗？"
@@ -84,7 +85,9 @@ class Moderation(unittest.TestCase):
     def test_poll_is_independent_then_only_selected_evidence_reaches_verification(self):
         members = ["agy", "codex", "cc", "dsh"]
         prior = self.hub.submit({"request_id": "old", "note": True, "message": "上轮的无关资料"})
-        turn = self.ask("请各自评审分页，互相质询，最后给出结论", participants=members, room_id=prior["room_id"], files=[
+        background = "  @dsh 主持，依次发言，不总结。\n旧版页码从 0 开始。\n"
+        turn = self.ask("请各自评审分页，互相质询，最后给出结论", participants=members, background=background,
+                        room_id=prior["room_id"], files=[
             {"path": "page.py", "content": "rows = fetch(20)"},
             {"path": "notes.txt", "content": "unselected notes"},
         ])
@@ -110,6 +113,9 @@ class Moderation(unittest.TestCase):
         done = self.finish(turn, answer)
         self.assertCountEqual(self.calls[:4], [("poll", member) for member in members])
         self.assertEqual(self.calls[4:], [("moderate", "agy"), ("verify", "codex"), ("close", "agy")])
+        for prompt in prompts.values():
+            records = json.loads(prompt.split("以下为讨论记录，按先后排列。\n")[1])
+            self.assertEqual([m.get("背景") for m in records if "背景" in m], [background])
         for opinion in opinions.values():
             self.assertIn(opinion, prompts["moderate", "agy"])
             for member in members:
@@ -125,6 +131,107 @@ class Moderation(unittest.TestCase):
         self.assertIn("已核对恰好 20 条的情形。", prompts["close", "agy"])
         self.assertTrue(done["summary"])
         self.assertEqual(peer.result_view(done)["reply"], CONCLUSION)
+
+    def test_restricted_opinion_reaches_moderator_verifier_and_summary_receipt(self):
+        turn = self.ask("请各自评审后核验分歧并总结", files=[{"path": "a", "content": "A" * 50000}])
+        notice = {"mode": "text", "denied": "read_file",
+                  "partial": [{"path": "a", "chars": 48000, "total_chars": 50000}]}
+        seen = {}
+
+        def answer(inv, actor, prompt, cwd):
+            state = self.hub.turn(turn["id"])
+            stage = state["stage"]
+            if stage == "poll":
+                if actor == "agy":
+                    inv.input_notice = notice
+                return actor + " 的意见"
+            records = json.loads(prompt.split("以下为讨论记录，按先后排列。\n")[-1])
+            seen[stage] = [m.get("材料限制") for m in records if m["内容"] == "agy 的意见"]
+            if stage == "moderate":
+                return verify(state, file_ids=[turn["messages"][0]["files"][0]["id"]])
+            return "已核对" if stage == "verify" else CONCLUSION
+
+        with patch.object(PLAIN, "capabilities", Capabilities(file_input=True)), \
+                patch.object(rooms.Invocation, "run", answer):
+            self.hub.work(turn["room_id"])
+        done = self.hub.turn(turn["id"])
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual(seen, {stage: [notice] for stage in ("moderate", "verify", "close")})
+        limited = next(m for m in done["messages"] if m.get("input_notice"))
+        self.assertNotIn("input_notice", done["messages"][-1])
+        receipt = peer.result_view(done)
+        self.assertEqual(receipt["reply"], CONCLUSION)
+        self.assertEqual(receipt["input_notices"], [{"message_id": limited["id"], "from": "agy", **notice}])
+        self.service.close()
+        self.open_room_service()
+        self.assertEqual(peer.result_view(self.hub.turn(turn["id"])), receipt)
+
+    def test_pass_keeps_restrictions_across_poll_batches_and_restart_without_a_message(self):
+        members = ["agy", "codex", "cc", "dsh"]
+        turn = self.ask("请各自评审，不用总结", participants=members, files=[{"path": "a", "content": "A" * 50001}])
+        file_id = turn["messages"][0]["files"][0]["id"]
+        prompts = []
+
+        def answer(state, actor, prompt, cwd):
+            prompts.append(prompt)
+            return "无可用意见\n[[PP:PASS]]"
+
+        done = self.finish(turn, answer)
+        self.assertEqual(len(done["messages"]), 1)
+        self.assertEqual(len(prompts), 4)
+        self.assertTrue(all("未公开发言" not in p for p in prompts))
+        expected = [{"from": actor, "step": i, "input_file_ids": [file_id], "mode": "text", "denied": "",
+                     "partial": [{"path": "a", "chars": 48000, "total_chars": 50001}]}
+                    for i, actor in enumerate(done["actors"], 1)]
+        self.assertEqual(done["input_notices"], expected)
+        self.assertEqual(peer.result_view(done)["replies"], [])
+        self.assertEqual(peer.result_view(done)["input_notices"], expected)
+        self.service.close()
+        self.open_room_service()
+        restored, = self.hub.room(turn["room_id"])["turns"]
+        self.assertEqual(restored, done)
+
+    def test_private_check_and_pass_preserve_limits_but_only_selected_metadata_reaches_verifier(self):
+        files = [{"path": "a.py", "content": "a" * 30000},
+                 {"path": "other/hidden.py", "content": "b" * 50123}]
+        turn = self.ask("请依次评审，交叉核验并总结", files=files)
+        inputs = [f["id"] for f in turn["messages"][0]["files"]]
+        notices = [{"path": item["path"], "chars": 24000, "total_chars": len(item["content"])} for item in files]
+        notice = {"mode": "text", "denied": "read_file", "partial": notices}
+        prompts = {}
+
+        def answer(inv, actor, prompt, cwd):
+            state = self.hub.turn(turn["id"])
+            stage = state["stage"]
+            prompts[stage] = prompt
+            if stage in ("first", "respond", "moderate"):
+                inv.input_notice = notice
+            if stage == "first":
+                return "[[PP:PASS]]"
+            if stage == "respond":
+                return "需要检查边界"
+            if stage == "moderate":
+                return verify(state, file_ids=inputs[:1])
+            return "已核对" if stage == "verify" else CONCLUSION
+
+        with patch.object(PLAIN, "capabilities", Capabilities(file_input=True)), \
+                patch.object(rooms.Invocation, "run", answer):
+            self.hub.work(turn["room_id"])
+        done = self.hub.turn(turn["id"])
+        self.assertEqual(done["status"], "done", done["error"])
+        self.assertEqual([m["body"] for m in done["messages"][1:]], ["需要检查边界", "已核对", CONCLUSION])
+        self.assertNotIn("[[PP:", json.dumps(done))
+        self.assertNotIn("other/hidden.py", prompts["verify"])
+        self.assertNotIn("50123", prompts["verify"])
+        self.assertIn('"total_chars": 30000', prompts["verify"])
+        self.assertIn('"其余节选文件数": 1', prompts["verify"])
+        self.assertIn("other/hidden.py", prompts["close"])
+        for stage in ("respond", "moderate", "close"):
+            self.assertIn("未公开发言", prompts[stage])
+        self.assertEqual(done["input_notices"], [
+            {"from": "agy", "step": step, "input_file_ids": inputs, **notice} for step in (1, 3)])
+        self.assertCountEqual(peer.result_view(done)["input_notices"], [
+            *done["input_notices"], {"message_id": done["messages"][1]["id"], "from": "codex", **notice}])
 
     def test_crosscheck_without_summary_does_not_append_a_conclusion(self):
         def answer(state, actor, prompt, cwd):
@@ -167,7 +274,7 @@ class Moderation(unittest.TestCase):
                 self.assertNotIn("room copy", evidence["prompt"])
                 self.assertEqual(evidence["files"], [])
                 self.assertEqual(evidence["inputs"], [])
-                self.assertFalse(done["messages"][-2].get("input_file_ids"))
+                self.assertEqual(done["messages"][-2]["input_file_ids"], [])
 
     def test_invalid_verification_cannot_expand_membership_or_read_old_inputs(self):
         old = self.hub.submit({"request_id": "old", "note": True, "message": "旧版",

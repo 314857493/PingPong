@@ -5,7 +5,9 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import List, Optional
 
-from moderation import CONTROL_LINE, split_signal, validate_verification
+from invitation import Invitation
+from message_text import control_line
+from moderation import split_signal, validate_verification
 
 
 PARALLELISM = 3
@@ -18,76 +20,16 @@ _CHAT = re.compile(
     r"(?:大家|各位|你们)?(?:hello|hi|hey|哈[喽啰]|嗨|你好|好|早上好|晚上好|早安|晚安|谢谢|多谢|thanks?|辛苦了|拜拜|再见|哈哈+|👋)"
     r"(?:大家|各位|你们|xdm|兄弟们|all|everyone|guys|啦|啊|呀|好|👋|[\s,，!！。~～])*",
     re.I)
-_POLL = re.compile(r"各自|分别(?:说|谈|给|提|看|评|回答|发表)|(?:独立|并行)(?:思考|给|看|评|审|分析|回答|发言|检查)|"
-                   r"先(?:独立|并行)(?=[，,、\s]|再)|各抒己见|"
-                   r"各(?:说|给|提)|征求.{0,10}意见|大家怎么看|\bindependently\b|\bin parallel\b", re.I)
-_SUMMARY = re.compile(
-    r"(?:总结|归纳|汇总)(?!页|面板|按钮|模块|功能|接口|组件|字段|模板|文档|报告|表格|视图|卡片)|"
-    r"(?:最后|给|形成|得出|达成|聊到|讨论到|直到|要有).{0,8}结论|定案|拍板|达成共识|"
-    r"(?:再|最后|一起|帮我)(?:来|做个|做出)?决定|做(?:个|出)?决策|拿个?主意|最后.{0,6}给[^，,。！？\n]{0,12}建议|"
-    r"\bsummari[sz]e\b|\bconsensus\b|\b(?:final (?:decision|recommendation)|reach a conclusion)\b", re.I)
-# Restrict negation to the requested action. In particular “意见不一致时追问”
-# asks for a check, and “不要追问，最后总结” still requires a conclusion.
-_NEGATION = (r"(?:不用|无需|不必|不要|别|免去|不需要|禁止|不)"
-             r"(?:你们|大家|另外|额外|自动|再|相互|互相|继续|做出?|给出?|最后|进行|直接|单独|任何|一个|作出?|最终|的|我|\s){0,4}")
-_NO_SUMMARY = re.compile(_NEGATION + r"(?:总结|归纳|汇总|结论|定案|拍板|决策|决定|达成共识)|"
-                         r"\bno summary\b|\b(?:do not|don't) summari[sz]e\b", re.I)
-_CHECK = r"(?:追问|质询|核验|复核|核实|核对|交叉(?:验证|核验|复核|质询)|互相验证|相互验证|互相提问|互相讨论)"
-_NO_ASK = re.compile(_NEGATION + _CHECK + r"|\bno follow[- ]?ups?\b", re.I)
-_DISPUTE = r"(?:分歧|争议|异议|不一致)"
-_CROSSCHECK = re.compile(r"质询|交叉(?:验证|核验|复核)|(?:互相|相互|依次|只)(?:验证|提问|核验|追问|复核)|"
-                         r"(?:核对|核实|核验|复核)(?:一下)?(?:关键|主要)?" + _DISPUTE + "|" +
-                         _DISPUTE + r".{0,10}" + _CHECK + r"|\bcross[- ]?examine\b", re.I)
-_ONLY_VIEWS = re.compile(r"(?<!不要)(?<!别)(?<!不)只(?:要|需|听|想听|看|收集|给|提|说)(?:各自|不同|大家|你们|一下|的|个人|独立){0,4}"
-                         r"(?:意见|观点|看法|建议|反馈)|\b(?:opinions|feedback) only\b", re.I)
-_SERIAL = re.compile(r"(?:依次|先后|轮流|逐个)(?!核验|质询|复核)|顺序发言|不要并行|不要独立|\bsequentially\b", re.I)
-_GROUP = re.compile(r"各位|大家|一起|所有人|每(?:个人|位)|都(?:说|谈|给|看|提)|多方|分别|互相|轮流|依次|各自")
 
 
 def visible_draft(text):
     """Hold back even a split control line while the CLI is still generating it."""
-    marker = CONTROL_LINE.search(text)
+    marker = control_line(text)
     if marker:
         return text[:marker.start()].rstrip()
     text = text.rstrip()
     before, _, tail = text.rpartition("\n")
     return before.rstrip() if "[[PP:".startswith(tail.lstrip().upper()) else text
-
-
-def addressed(text, members, agents):
-    """Resolve addresses before checking membership so a missed @ never becomes a broadcast."""
-    aliases = {agent.name.casefold(): key for key, agent in agents.items()}
-    aliases.update({key: key for key in agents})
-    names = "|".join(re.escape(a) for a in sorted(aliases, key=len, reverse=True))
-    pattern = rf"({names})(?![\w/-])"
-    # A leading address may be misspelled. Elsewhere only known names are
-    # addresses: package scopes, decorators and email addresses are ordinary text.
-    mentions = []
-    address = rf"(?<![\w@])[@＠](?:{pattern}|([a-z][\w-]*)(?=[\s,:，：、!?！？。]|$))"
-    for match in re.finditer(address, text, re.I | re.ASCII):
-        if match[1]:
-            mentions.append(aliases[match[1].casefold()])
-        elif re.fullmatch(r"(?:请|请问|问问|让)?\s*", text[:match.start()]):
-            mentions.append(match[2].lower())
-    if mentions:
-        return list(dict.fromkeys(mentions))
-    prefix = re.match(rf"^(?:请|问问|请问|让)?\s*({pattern}(?:\s*(?:和|与|、|以及|还有|,|，)\s*{pattern})*)"
-                      r"\s*(?=[,，:：]|你|帮|请|说说|怎么看|看看|回答|各自|分别|一起)", text, re.I | re.ASCII)
-    if prefix:
-        return list(dict.fromkeys(aliases[a.casefold()] for a in re.findall(pattern, prefix[1], re.I | re.ASCII)))
-    return members
-
-
-def named_host(text, agents):
-    """A role assignment selects a moderator, not the entire guest list."""
-    names = {agent.name.casefold(): key for key, agent in agents.items()}
-    names.update({key: key for key in agents})
-    choices = "|".join(re.escape(a) for a in sorted(names, key=len, reverse=True))
-    match = re.search(rf"(?:由|让|请|指定)\s*[@＠]?({choices})\s*(?:负责|来|担任)?主持(?!机制|功能|模式|流程)",
-                      text, re.I | re.ASCII)
-    if match:
-        return names[match[1].casefold()], text[:match.start()] + " " + text[match.end():]
-    return "", text
 
 
 @dataclass
@@ -103,15 +45,15 @@ class Moderation:
     phase: str = ""
     verification: Optional[dict] = None
     questions: list = field(default_factory=list)
+    excluded_hosts: list = field(default_factory=list)
+    has_opinion: Optional[bool] = None  # Unknown only for schedules saved before this flag existed.
 
     @classmethod
-    def for_request(cls, text, host, fixed, addressed_group):
-        only_views = bool(_ONLY_VIEWS.search(text))
-        no_ask = only_views or bool(_NO_ASK.search(text))
-        return cls(host, fixed, no_summary=only_views or bool(_NO_SUMMARY.search(text)),
-                   no_ask=no_ask, sequential=bool(_SERIAL.search(text)),
-                   hear_group=addressed_group or only_views or bool(_GROUP.search(text)),
-                   crosscheck=not no_ask and bool(_CROSSCHECK.search(text)))
+    def for_request(cls, request):
+        host = request.host or next((a for a in request.speakers if a not in request.excluded_hosts), "")
+        return cls(host, bool(request.host), no_summary=request.summary is False, no_ask=request.crosscheck is False,
+                   sequential=request.order == "serial", excluded_hosts=request.excluded_hosts,
+                   hear_group=request.hear_group, crosscheck=request.crosscheck is True, has_opinion=False)
 
     def new_question(self, text):
         # One pinned input set per discussion. Preserve identifiers and
@@ -139,6 +81,8 @@ class Schedule:
     steps: list = field(default_factory=list)
     output: str = ""
     moderation: Optional[Moderation] = None
+    # Successful steps without public messages (e.g. PASS or a private check).
+    input_notices: list = field(default_factory=list)
 
     @classmethod
     def start(cls, members, text, agents, sender, *, steps=None, output=""):
@@ -149,23 +93,20 @@ class Schedule:
         stop = _STOP.match(text) if sender == "you" else None
         if stop and stop.end() == len(text):
             return cls([], "stop")
-        host, invitation = named_host(text, agents) if len(members) > 1 and not output else ("", text)
-        addressed_members = addressed(invitation, None, agents) if sender == "you" or len(members) > 1 else None
-        speakers = addressed_members or members
-        if host and host not in speakers:
-            speakers = [*speakers, host]
+        if sender != "you" and len(members) == 1:
+            return cls(members, "direct", output=output)
+        request = Invitation.parse(text, agents, members, allow_host=len(members) > 1 and not output)
+        speakers = request.speakers
+        if not speakers:
+            return cls([], "stop")
         if len(speakers) == 1:
             return cls(speakers, "direct", output=output)
         if not output and len(text) <= 80 and _CHAT.fullmatch(text):
             return cls(speakers[:1], "chat")
-        mode = "poll" if _POLL.search(text) else "discuss"
-        policy = None
-        if not output:
-            policy = Moderation.for_request(text, host or speakers[0], bool(host), bool(addressed_members))
-            if policy.sequential:
-                mode = "discuss"
+        mode = "poll" if request.order == "poll" else "discuss"
+        policy = None if output else Moderation.for_request(request)
         summary = ""
-        if (host or _SUMMARY.search(text)) and not (policy.no_summary if policy else _NO_SUMMARY.search(text)):
+        if request.summary is True or (request.host and request.summary is None):
             summary = policy.host if policy else speakers[0]
         if stop and not output and mode == "discuss" and not summary:
             return cls(speakers[:1], "direct")
@@ -215,7 +156,8 @@ class Schedule:
             # Only a completed participant can stand in for the default host.
             # A named moderator and an explicit evidence check must never be reassigned.
             if policy.phase != "verify" and not policy.fixed_host and policy.host not in available:
-                replacement = next((a for a in self.actors[:step] if a in available), None)
+                replacement = next((a for a in self.actors[:step]
+                                    if a in available and a not in policy.excluded_hosts), None)
                 if replacement:
                     policy.host = self.actors[step] = replacement
                     if self.summarize:
@@ -230,7 +172,8 @@ class Schedule:
         self.actors[step:] = pending
         if policy:
             if policy.host not in available and not policy.fixed_host:
-                policy.host = next(a for a in self.actors if a in available)
+                policy.host = next((a for a in self.actors if a in available and a not in policy.excluded_hosts),
+                                   policy.host)
                 if self.summarize:
                     self.summarize = policy.host
         elif self.summarize and self.summarize not in available:
@@ -245,11 +188,13 @@ class Schedule:
         remaining = not policy.no_ask and self.followups < MAX_FOLLOWUPS
         return {
             "host": policy.host, "members": members, "summary": bool(self.summarize),
+            "ask_target": self.actors[step + 1] if policy.sequential and step + 1 < len(self.actors) else "",
             "intent": stage == "first" or (stage == "poll" and actor == policy.host),
             "crosscheck": policy.crosscheck, "allow_ask": remaining and not policy.crosscheck,
             "can_verify": bool(stage == "moderate" and remaining and opinions and len(members) > 1),
             "verification": policy.verification,
             "message_ids": [m["id"] for m in opinions],
+            "input_notices": [] if stage in ("poll", "verify") else self.input_notices,
             "files": [{k: f[k] for k in ("id", "path", "version")} for f in files] if policy.phase else [],
         }
 
@@ -334,7 +279,10 @@ class Schedule:
         elif (stage != "poll" and directive == "ask" and answer and self.followups < MAX_FOLLOWUPS
               and (not policy or briefing["allow_ask"])):
             target = payload["target"]
+            # In an explicit sequence, a peer may address the next speaker
+            # but cannot move a later speaker forward or insert another call.
             if (target in self.actors and target != actor
+                    and (not policy or not briefing.get("ask_target") or target == briefing["ask_target"])
                     and (not policy or (target in briefing["members"] and policy.new_question(answer)))):
                 if target in self.actors[step + 1:]:
                     self.actors.pop(self.actors.index(target, step + 1))
@@ -348,9 +296,12 @@ class Schedule:
                         policy.phase = "moderate"
                     else:
                         self.closing = True
+        if policy and answer.strip():
+            policy.has_opinion = True
         if step + 1 == len(self.actors):
             if policy:
-                if self.summarize or (policy.crosscheck and self.followups < MAX_FOLLOWUPS):
+                if policy.host and (self.summarize or (policy.crosscheck and policy.has_opinion
+                                                        and self.followups < MAX_FOLLOWUPS)):
                     policy.phase = "moderate"
                     self.actors.append(policy.host)
             elif self.summarize:

@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from discussion import Schedule, discussion_members, participants
-from errors import Problem
+from errors import Problem, public_turn_error
 from handoff import FILE_FIELDS, capture_files, file_path, steps_for
 
 
@@ -17,12 +17,14 @@ def request_token(payload):
     return token
 
 
-def turn_fingerprint(payload, actor, text, room_id, workspace):
+def turn_fingerprint(payload, actor, text, room_id, workspace, background):
     # Hash what was requested, before defaults, membership and workspace binding
     # are resolved. Replays don't depend on today's set of installed agents.
     intent = [room_id, workspace, actor, text, payload.get("note", False),
               payload.get("first"), payload.get("target"), payload.get("participants")]
     extra = {k: payload[k] for k in FILE_FIELDS if k in payload}
+    if background:  # Preserve pre-upgrade hashes for invitations without background.
+        extra["background"] = background
     if extra:
         intent.append(extra)
     digest = hashlib.sha256()
@@ -70,12 +72,14 @@ class RoomService:
         step = row["step"] or 0
         speakers = self.scheduler.speakers(row, schedule)
         details = {"steps": schedule.steps} if schedule.steps else {}
+        if schedule.input_notices:
+            details["input_notices"] = schedule.input_notices
         if row["status"] in ("queued", "running"):
             details["stage"] = schedule.stage(step)
         if schedule.output:
             details["output"] = schedule.output
         return {**details, "id": row["id"], "room_id": row["room_id"], "status": row["status"],
-                "error": row["error"], "actors": schedule.actors, "step": step,
+                "error": public_turn_error(row["error"]), "actors": schedule.actors, "step": step,
                 "participants": participants(row), "speakers": speakers,
                 "summary": schedule.closing and row["status"] == "done",
                 "created": row["created"], "workspace": row["workspace"],
@@ -96,7 +100,7 @@ class RoomService:
 
     def room(self, room_id, limit=None, before=None):
         with self.changed:
-            result = dict(self.repo.room_row(room_id))
+            result = self.repo.room_row(room_id, include_inputs=True)
             history, cursor = self.repo.room_history(room_id, limit, before)
             turns = [self.turn_view(row, messages) for row, messages in history]
             result["turns"] = turns
@@ -154,7 +158,7 @@ class RoomService:
             if ids is None:
                 room = self.room(room_id, limit) if room_id else None
             else:
-                room = dict(self.repo.room_row(room_id))
+                room = self.repo.room_row(room_id, include_inputs=True)
                 sender, plan = self.repo.last_discussion(room_id, "you")
                 room["participants"] = discussion_members(sender, plan)
                 room["turns"] = [self.turn_view(row, messages)
@@ -173,6 +177,7 @@ class RoomService:
         deadline = time.monotonic() + wait
         with self.changed:
             row = self.repo.turn_row(turn_id)
+            prior_error = row["error"]
             while row["status"] in ("running", "queued") and not self.bus.closing:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -181,6 +186,8 @@ class RoomService:
                     raise ConnectionAbortedError("Waiter disconnected")
                 self.changed.wait(min(remaining, 1) if disconnected else remaining)
                 row = self.repo.turn_row(turn_id)
+                if row["error"] and row["error"] != prior_error:
+                    break  # A poll can still be running after one speaker failed.
             return self.turn_view(row)
 
     def participants_for(self, payload, actor, room_id, saved, available):
@@ -261,16 +268,23 @@ class RoomService:
         if not isinstance(actor, str) or not isinstance(text, str) or not text.strip():
             raise Problem("请输入要讨论的内容。")
         text = text.strip()
-        if len(text) > 32000:
-            raise Problem("单条发言最多 32,000 个字符。")
         if not isinstance(payload.get("note", False), bool):
             raise Problem("note 应为布尔值。")
+        background = payload.get("background", "")
+        if not isinstance(background, str):
+            raise Problem("background 应为字符串。")
+        if not background.strip():
+            background = ""
+        if background and payload.get("note"):
+            raise Problem("仅记录消息时请把背景写在正文中。")
+        if len(text) + len(background) > 32000:
+            raise Problem("单条发言和背景合计最多 32,000 个字符。")
         if room_id is None:
             room_id = ""
         if not isinstance(room_id, str):
             raise Problem("讨论编号无效。")
         workspace = project_path(payload)
-        fingerprint = turn_fingerprint(payload, actor, text, room_id, workspace)
+        fingerprint = turn_fingerprint(payload, actor, text, room_id, workspace, background)
         # An identical replay must still work if its original project has moved.
         # Snapshot sources without holding the room lock, then check the key again.
         files = None
@@ -291,7 +305,7 @@ class RoomService:
             if old:
                 if old["request_hash"]:
                     matches = old["request_hash"] == fingerprint
-                elif any(k in payload for k in FILE_FIELDS):
+                elif background or any(k in payload for k in FILE_FIELDS):
                     matches = False
                 else:
                     # Older databases retained resolved recipients, but not how they were chosen.
@@ -332,7 +346,8 @@ class RoomService:
                     raise Problem("本讨论属于其他工作目录。请沿用原目录或发起新讨论。", 400, "workspace_mismatch")
                 workspace = workspace or room["workspace"]
             row, interrupted = self.repo.submit(room_id, workspace, token, actor, text, plan, schedule,
-                                                actor == "you" and not payload.get("note"), fingerprint, files, merge)
+                                                actor == "you" and not payload.get("note"), fingerprint, files, merge,
+                                                background=background)
             room_id = row["room_id"]
             for turn_id in interrupted:
                 self.scheduler.cancel(room_id, turn_id)

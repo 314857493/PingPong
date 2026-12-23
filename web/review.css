@@ -52,8 +52,25 @@
 .attachment .icon-button { color: var(--green); width: 30px; height: 31px; flex-shrink: 0; }
 .attachment .icon-button:hover { background: #dde6d9; }
 .attachment .icon-button .ico { width: 14px; }
+.file-group[aria-expanded="true"] .ico { transform: rotate(180deg); }
+.selection-note, .restore-files { color: var(--muted); font-size: 12px; }
+.turn-notices { margin: -12px 0 18px 45px; }
+.restore-files { border: 0; color: var(--green); background: transparent; padding: 4px; }
+.restore-files:hover { text-decoration: underline; }
 .anchor { padding: 0 1px; display: inline; color: var(--green); font: 13.5px var(--mono); text-decoration: underline; text-decoration-color: #79978a; text-underline-offset: 3px; overflow-wrap: anywhere; }
 .anchor:hover { background: #e6ecdf; }
+.input-notice {
+  width: fit-content; max-width: 100%; margin-block: 6px 8px; padding: 5px 10px;
+  color: #805019; background: #f7efe0; border-radius: 7px; font-size: 12px; line-height: 1.7;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+.input-notice summary { cursor: pointer; }
+.input-notice summary:focus-visible { outline: 2px solid #417961; outline-offset: 2px; }
+.input-notice ul { margin: 4px 0 0; padding: 0; list-style: none; }
+.input-notice li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
+.input-notice li + li { margin-top: 4px; }
+.input-notice .anchor { font-size: 12px; text-align: start; line-height: inherit; word-break: break-all; }
+.foot .receipt { color: #805019; white-space: normal; overflow-wrap: anywhere; }
 #files {
   grid-area: 2 / 2; background: var(--sheet); border-left: 1px solid var(--rule);
   min-width: 0; min-height: 0; display: flex; flex-direction: column;
@@ -175,7 +192,7 @@
   #files .file { gap: 5px; }
   .file .path { font-size: 12px; }
   .owner, .foot .info { font-size: 11px; }
-  #files #cite .ico, .speaker-suffix { display: none; }
+  #files #cite .ico { display: none; }
   #files #tabs button { padding-inline: 6px; }
   .composer { padding-inline: 10px; }
 }

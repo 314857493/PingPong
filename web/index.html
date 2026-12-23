@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/review.css">
   <script src="/diff.js" defer></script>
+  <script src="/drafts.js" defer></script>
   <script src="/review.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -76,7 +77,7 @@
               <button type="button" id="attach" class="icon-button" title="添加文件" aria-label="添加文件" hidden><svg class="ico"><use href="#i-clip"/></svg></button>
               <div class="first-speaker">
                 <button type="button" id="first" aria-haspopup="menu" aria-controls="speaker-menu" aria-expanded="false" disabled>请选择参与者</button>
-                <div id="speaker-menu" class="speaker-menu" role="menu" aria-label="先发言的 Agent" hidden></div>
+                <div id="speaker-menu" class="speaker-menu" role="menu" aria-label="默认先发言的 Agent" hidden></div>
               </div>
               <button id="send" class="send" type="submit" disabled title="Enter 发送，Shift+Enter 换行"><span>发送</span><svg class="ico"><use href="#i-arr"/></svg></button>
             </div>

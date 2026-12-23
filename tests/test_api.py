@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import rooms
 import server
 from adapters import ADAPTERS, Adapter, Capabilities
 from agents import Invocation
+from errors import HeadlessPermissionDenied
 from registry import Agent
 
 
@@ -58,6 +60,24 @@ class LocalAPI(unittest.TestCase):
         finally:
             client.close()
 
+    def test_page_serves_all_composer_dependencies_before_the_app(self):
+        def fetch(path, mime):
+            client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            try:
+                client.request("GET", path)
+                response = client.getresponse()
+                self.assertEqual(response.status, 200, path)
+                self.assertEqual(response.headers.get_content_type(), mime, path)
+                return response.read().decode("utf-8")
+            finally:
+                client.close()
+
+        scripts = re.findall(r'<script\b[^>]*\bsrc="([^"]+)"', fetch("/", "text/html"))
+        self.assertIn("/drafts.js", scripts)
+        self.assertLess(scripts.index("/drafts.js"), scripts.index("/app.js"))
+        for src in scripts:
+            self.assertTrue(fetch(src, "text/javascript").strip(), src)
+
     def test_replay_compares_intent_even_when_the_resolved_recipients_are_identical(self):
         initial = {"message": "相同内容", "request_id": "first", "target": "review"}
         first = self.call("/api/v1/turns", initial, 202)
@@ -75,6 +95,58 @@ class LocalAPI(unittest.TestCase):
         self.hub.registry.remove("review")
         self.assertEqual(self.call(path, {**follow, "room_id": first["room_id"], "note": False}, 202), receipt)
         self.assertEqual(len(self.hub.room(first["room_id"])["turns"]), 2)
+
+    def test_background_is_distinct_from_request_and_survives_replay_and_readers(self):
+        background = "  @Cursor 这个问题上轮由 agy 主持。\n依次发言，互相追问，最后总结。\n"
+        args = {"request_id": "scope", "message": "请 @DSH 看看", "participants": ["agy", "cursor", "dsh"],
+                "background": background}
+        start = self.call("/api/v1/turns", args, 202)
+        self.assertEqual(start["actors"], ["dsh"])
+        room = "/api/v1/rooms/" + start["room_id"]
+        self.assertEqual(self.call("/api/v1/turns", args, 202), start)
+        for change in ("", background.strip(), "新材料"):
+            conflict = self.call("/api/v1/turns", {**args, "background": change}, 409)
+            self.assertEqual(conflict["error"]["code"], "request_conflict")
+        self.assertEqual(self.call(room)["title"], args["message"])
+        prompts = []
+        def reply(inv, actor, prompt, cwd):
+            prompts.append(json.loads(prompt.split("以下为讨论记录，按先后排列。\n")[1]))
+            if len(prompts) == 1:
+                raise RuntimeError("请重试")
+            return "已读"
+        with patch.object(Invocation, "run", reply):
+            self.hub.work(start["room_id"])
+            self.assertEqual(self.hub.turn(start["id"])["status"], "failed")
+            self.hub.change_turn(start["id"], "retry")
+            self.hub.work(start["room_id"])
+        self.assertEqual(prompts, [[{"发言人": "用户", "内容": args["message"], "背景": background}]] * 2)
+        self.assertEqual(self.hub.turn(start["id"])["status"], "done")
+        events = self.hub.events(start["room_id"], limit=30)
+        try:
+            _, event = next(events)
+        finally:
+            events.close()
+        for page in (self.call(room)["turns"][0], self.call(room + "/messages"),
+                     self.call("/api/v1/turns/" + str(start["id"])), event["room"]["turns"][0],
+                     peer.use_tool("codex", "read_room", {"room_id": start["room_id"]})):
+            opening, answer = page["messages"]
+            self.assertEqual((opening["body"], opening["background"]), (args["message"], background))
+            self.assertNotIn("background", answer)
+
+    def test_background_validation_and_blank_background_keep_legacy_requests_compatible(self):
+        payload = {"request_id": "initial", "message": "a", "target": "review"}
+        for value in ([], None, 7, False, "x" * 32000):
+            self.call("/api/v1/turns", {**payload, "background": value}, 400)
+        self.call("/api/v1/turns", {"message": "a", "note": True, "background": "b", "request_id": "n"}, 400)
+        self.call("/api/turns", {**payload, "background": "b"}, 400)
+        valid = self.call("/api/v1/turns", {**payload, "background": "b" * 31999}, 202)
+        self.assertEqual(len(valid["messages"][0]["background"]), 31999)
+        normal = {**payload, "request_id": "normal"}
+        first = self.call("/api/v1/turns", normal, 202)
+        self.assertNotIn("background", first["messages"][0])
+        self.assertEqual(first, self.call("/api/v1/turns", {**normal, "background": " \t\r\n"}, 202))
+        self.hub.db.execute("UPDATE turns SET request_hash=NULL WHERE id=?", (first["id"],))
+        self.call("/api/v1/turns", {**normal, "background": "new"}, 409)
 
     def test_mcp_invites_and_reads_handoffs_and_http_metadata(self):
         self.hub.registry.register("editor", "编辑", ["/bin/cat", "in/首评.md"])
@@ -101,6 +173,112 @@ class LocalAPI(unittest.TestCase):
         self.assertEqual(messages[-1]["files"], result["files"][-1:])
         self.assertNotIn("原内容", json.dumps(next(self.hub.events(first["room_id"], limit=30)), ensure_ascii=False))
         self.assertEqual(self.call("/api/v1/rooms/" + first["room_id"] + "/files")["files"], result["files"][::-1])
+
+    def test_text_retry_bounds_follow_a_report_through_mcp_sse_and_http(self):
+        args = {"message": "附件评审", "target": "agy", "output": "report.md",
+                "files": [{"path": "src/规则.md", "content": "甲" * 48000 + "末"}]}
+        first = peer.use_tool("codex", "ask_peer", args, first_wait=False)
+        room_id = first["room_id"]
+        events = self.hub.events(room_id, limit=30)
+        next(events)
+
+        def attempt(inv, actor, prompt, cwd, *, text_only=False):
+            if not text_only:
+                raise HeadlessPermissionDenied("读取受限", permission="read_file")
+            self.assertNotIn("直接返回完整报告正文", prompt)
+            return "仅核对开头。\n[[PP:FILE]]\n仅核对开头。\n[[PP:END_FILE]]"
+
+        with patch.object(Invocation, "run", attempt):
+            self.hub.work(room_id)
+        receipt = peer.use_tool("codex", "wait_for_reply", {"turn_id": first["turn_id"]})
+        notice = {"mode": "text", "denied": "read_file",
+                  "partial": [{"path": "src/规则.md", "chars": 48000, "total_chars": 48001}]}
+        self.assertEqual(receipt["input_notice"], notice)
+        self.assertEqual(receipt["files"][-1]["path"], "report.md")
+        report = receipt["files"][-1]
+        self.assertTrue(report["based_on_excerpts"])
+        self.assertNotIn("based_on_excerpts", receipt["files"][0])
+        self.assertEqual(peer.use_tool("codex", "list_room_files", {"room_id": room_id})["files"][0], report)
+        doc = peer.use_tool("codex", "read_room_file", {"room_id": room_id, "file_id": report["id"]})
+        self.assertEqual(doc, {**report, "content": "仅核对开头。\n"})
+        self.assertNotIn("src/规则.md", json.dumps(doc, ensure_ascii=False))
+        self.assertNotIn("甲", json.dumps(receipt, ensure_ascii=False))
+        page = peer.use_tool("codex", "read_room", {"room_id": room_id})
+        self.assertEqual(page["latest_turn"]["input_notice"], notice)
+        self.assertEqual(page["messages"][-1]["input_notice"], notice)
+        kind, update = next(events)
+        self.assertEqual(kind, "turns")
+        for data in (update["room"], self.call("/api/v1/rooms/" + room_id)):
+            self.assertEqual(data["turns"][0]["messages"][-1]["input_notice"], notice)
+            self.assertEqual(data["turns"][0]["messages"][-1]["files"], [report])
+        later = self.hub.submit({"room_id": room_id, "target": "review", "message": "核对报告",
+                                 "files": [{"id": report["id"]}], "request_id": "later"})
+        with patch.object(Invocation, "run", return_value="已检查") as review:
+            self.hub.work(room_id)
+        self.assertIn("基于节选生成", review.call_args.args[1])
+        self.assertEqual(self.hub.turn(later["id"])["messages"][0]["files"], [report])
+
+    def test_limited_pass_survives_a_later_retry_in_http_sse_and_mcp(self):
+        args = {"message": "请大家依次评审，不用总结", "participants": ["agy", "cc"],
+                "files": [{"path": "input.txt", "content": "x" * 50001}]}
+        first = peer.use_tool("codex", "ask_peer", args, first_wait=False)
+        room = first["room_id"]
+        turn = {"turn_id": first["turn_id"]}
+        events = self.hub.events(room, limit=30)
+        next(events)
+        calls = []
+
+        def attempt(inv, actor, prompt, cwd, *, text_only=False):
+            calls.append((actor, text_only))
+            if actor == "agy":
+                if not text_only:
+                    raise HeadlessPermissionDenied("命令受限", permission="command")
+                return "不能判断\n[[PP:PASS]]"
+            if calls.count(("cc", False)) == 1:
+                raise RuntimeError("临时失败")
+            return "已核对"
+
+        expected = [{"from": "agy", "step": 1, "input_file_ids": [first["files"][0]["id"]],
+                     "mode": "text", "denied": "command",
+                     "partial": [{"path": "input.txt", "chars": 48000, "total_chars": 50001}]}]
+        with patch.object(Invocation, "run", attempt):
+            self.hub.work(room)
+            failed = peer.use_tool("codex", "wait_for_reply", turn)
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["input_notices"], expected)
+            self.assertEqual(peer.use_tool("codex", "retry_turn", turn)["input_notices"], expected)
+            self.hub.work(room)
+        self.assertEqual(calls, [("agy", False), ("agy", True), ("cc", False), ("cc", False)])
+        kind, update = next(events)
+        self.assertEqual(kind, "turns")
+        for data in (update["room"]["turns"][0], self.call("/api/v1/rooms/" + room)["turns"][0],
+                     peer.use_tool("codex", "wait_for_reply", turn),
+                     peer.use_tool("codex", "read_room", {"room_id": room})["latest_turn"]):
+            self.assertEqual(data["status"], "done")
+            self.assertEqual(data["input_notices"], expected)
+            self.assertNotIn("不能判断", json.dumps(data, ensure_ascii=False))
+            self.assertNotIn("[[PP:", json.dumps(data))
+
+    def test_full_text_can_update_target_even_when_another_file_is_truncated(self):
+        def attempt(inv, actor, prompt, cwd, *, text_only=False):
+            if not text_only:
+                raise HeadlessPermissionDenied("命令受限", permission="command")
+            self.assertIn("同名", prompt)
+            return "更新说明\n[[PP:FILE]]\n完整新稿\n[[PP:END_FILE]]"
+
+        for i, extra in enumerate(([], [{"path": "b", "content": "y" * 50000}])):
+            text = "甲" * (48000 if not extra else 5)
+            turn = self.hub.submit({"request_id": f"edit-{i}", "target": "agy", "message": "修改说明",
+                                    "files": [{"path": "a.md", "content": text}, *extra], "output": "a.md"})
+            with patch.object(Invocation, "run", attempt):
+                self.hub.work(turn["room_id"])
+            receipt = peer.use_tool("codex", "wait_for_reply", {"turn_id": turn["id"]})
+            self.assertEqual(receipt["status"], "done", receipt)
+            self.assertEqual(receipt["files"][-1]["parent_id"], receipt["files"][0]["id"])
+            self.assertEqual(self.hub.read_room_file(turn["room_id"], receipt["files"][-1]["id"])["content"],
+                             "完整新稿\n")
+            partial = [{"path": "b", "chars": 47995, "total_chars": 50000}] if extra else []
+            self.assertEqual(receipt["input_notice"], {"mode": "text", "denied": "command", "partial": partial})
 
     def test_web_edit_is_a_revision_and_keeps_other_files_and_the_running_turn(self):
         headers = {"Origin": f"http://127.0.0.1:{self.port}"}
@@ -261,6 +439,32 @@ class LocalAPI(unittest.TestCase):
         rejected = self.call(path, {**follow, "request_id": "c"}, 400)
         self.assertEqual(rejected["error"]["code"], "participants_unavailable")
         self.assertEqual(len(self.hub.room(initial["room_id"])["turns"]), 2)
+
+    def test_saved_permission_errors_are_readable_without_overwriting_history(self):
+        def denied(tool):
+            return (f'agy 未能答复。jetski: no output produced — a tool required the "{tool}" permission '
+                    'that headless mode cannot prompt for, so it was auto-denied. '
+                    f'Add an allow-rule under permissions.allow in settings.json (e.g. {tool}(<target>)). '
+                    'Alternatively, re-run with --dangerously-skip-permissions to auto-approve all tools.')
+
+        for tool, action in (("command", "执行命令"), ("read_file", "读取文件")):
+            with self.subTest(tool=tool):
+                raw = denied(tool) + " Codex 本次发言超时。"
+                expected = f"agy 未能答复。{action}需要授权，后台无法弹窗确认。 Codex 本次发言超时。"
+                # Text quoted by a user is ordinary content, even when it matches a diagnostic.
+                turn = self.hub.submit({"message": raw, "target": "agy", "request_id": tool})
+                room, tid = turn["room_id"], turn["id"]
+                self.hub.repo.set_status(tid, "failed", raw)
+                for view in (self.call(f"/api/v1/turns/{tid}"),
+                             self.call(f"/api/v1/rooms/{room}")["turns"][0],
+                             next(self.hub.events(room, limit=30))[1]["room"]["turns"][0]):
+                    self.assertEqual(view["error"], expected)
+                    self.assertEqual(view["status"], "failed")
+                    self.assertEqual(view["messages"][0]["body"], raw)
+                receipt = peer.use_tool("codex", "wait_for_reply", {"turn_id": tid})
+                self.assertEqual(receipt["detail"], expected)
+                self.assertEqual(self.hub.repo.turn_row(tid)["error"], raw)
+                self.assertEqual(self.call(f"/api/v1/turns/{tid}/retry", {})["error"], "")
 
     def test_snapshot_includes_the_live_turn_outside_the_history_window(self):
         initial = self.hub.submit({"message": "第一问", "target": "review", "request_id": "a"})

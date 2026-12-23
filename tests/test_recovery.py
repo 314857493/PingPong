@@ -181,8 +181,9 @@ class Recovery(unittest.TestCase):
             old = hub.submit({**base, "message": "旧问题", "request_id": "old"})
             hub.change_turn(old["id"], "stop")
             base["room_id"] = old["room_id"]
-            hub.submit({**base, "message": "排队在前", "request_id": "ahead"})
-            current = hub.submit({**base, "message": "本轮问题", "request_id": "now"})
+            hub.submit({**base, "message": "排队在前", "background": "前一轮材料", "request_id": "ahead"})
+            background = "  上次由 @Cursor 主持。\n最后总结。\n"
+            current = hub.submit({**base, "message": "本轮问题", "background": background, "request_id": "now"})
             with patch.object(rooms.Invocation, "run", side_effect=["排队期间的答复", RuntimeError("中断")]):
                 hub.work(old["room_id"])
             self.assertEqual(hub.turn(current["id"])["status"], "failed")
@@ -198,6 +199,10 @@ class Recovery(unittest.TestCase):
         prompt = run.call_args.args[1]
         self.assertIn("排队期间的答复", prompt)
         self.assertNotIn("补回的旧答复", prompt)
+        self.assertEqual(resumed.turn(current["id"])["messages"][0]["background"], background)
+        transcript = json.loads(prompt.splitlines()[-1])
+        self.assertEqual([message["背景"] for message in transcript if "背景" in message],
+                         ["前一轮材料", background])
 
     def test_v1_migration_survives_reopening(self):
         db = sqlite3.connect(self.root / "rooms.sqlite3")
@@ -217,6 +222,8 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(hub.turn(1)["workspace"], "")
                 self.assertEqual(hub.turn(2)["workspace"], "/old/project")
                 old = hub.turn(1)["messages"][0]
+                self.assertNotIn("background", old)
+                self.assertNotIn("input_notice", old)
                 self.assertEqual((old["body"], old["model"], old["model_source"]), ("旧记录", "", ""))
                 hub.submit({"message": "补充", "note": True, "room_id": "r1",
                             "workspace": str(APP), "request_id": "follow"})
