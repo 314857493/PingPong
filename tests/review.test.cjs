@@ -5,8 +5,8 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const source = ["drafts", "review"].map(name => fs.readFileSync(path.join(__dirname, "../web/" + name + ".js"), "utf8")).join("\n");
-const {FileDraft, FileSelection, fileReferences, fileOccurrence, nextDelivery, inputStatus, revisionBase} =
-  vm.runInNewContext(source + "\n({FileDraft, FileSelection, fileReferences, fileOccurrence, nextDelivery, inputStatus, revisionBase})", {TextEncoder});
+const {FileDraft, FileSelection, fileReferences, citedFile, fileOccurrence, nextDelivery, inputStatus, revisionBase} =
+  vm.runInNewContext(source + "\n({FileDraft, FileSelection, fileReferences, citedFile, fileOccurrence, nextDelivery, inputStatus, revisionBase})", {TextEncoder});
 const unchanged = item => item;
 const fields = selection => structuredClone(selection.prepare(false, unchanged).fields);
 
@@ -124,8 +124,47 @@ test("an empty input list never falls back to the opening attachment", () => {
   const legacy = {id: 2}, check = {id: 3, input_file_ids: []};
   const turn = {messages: [{id: 1, files: [file]}, legacy, check]};
   const catalog = new Map([[file.id, file]]);
-  assert.equal(fileReferences(turn, legacy, catalog).get(file.path), file);
+  const opening = fileReferences(turn, turn.messages[0], catalog);
+  assert.equal(citedFile(opening, "in/orders.py"), file);
+  assert.equal(citedFile(opening, "out/orders.py"), undefined);
+  assert.equal(fileReferences(turn, legacy, catalog).get(file.path).input, file);
   assert.equal(fileReferences(turn, check, catalog).size, 0);
+});
+
+test("workspace prefixes constrain explicit versions to the message's own inputs and outputs", () => {
+  const input = {id: 7, path: "stock.csv", version: 2};
+  const output = {id: 8, path: input.path, version: 3, parent_id: input.id};
+  const other = {id: 9, path: input.path, version: 4};
+  const catalog = new Map([output, other].map(file => [file.id, file]));
+  const message = {id: 2, input_file_ids: [7], files: [output]};
+  const turn = {messages: [{id: 1}, message]};
+  const partial = fileReferences(turn, message, catalog);
+  assert.equal(citedFile(partial, "stock.csv", undefined, 3), undefined);
+  assert.equal(citedFile(partial, "out/stock.csv", undefined, 3), output);
+  assert.equal(citedFile(partial, "stock.csv", 3, 3), output);
+  catalog.set(input.id, input);
+  const refs = fileReferences(turn, message, catalog);
+  assert.equal(citedFile(refs, "stock.csv", undefined, 3), input);
+  assert.equal(citedFile(refs, "stock.csv", 2), input);
+  assert.equal(citedFile(refs, "stock.csv", 3, 1), output);
+  assert.equal(citedFile(refs, "stock.csv", 4), undefined);
+  assert.equal(citedFile(refs, "in/stock.csv", 3), undefined);
+  assert.equal(citedFile(refs, "out/stock.csv", 2), undefined);
+  assert.equal(citedFile(refs, "out/stock.csv", 3), output);
+});
+
+test("a real in or out directory cannot silently shadow a workspace alias", () => {
+  const input = {id: 1, path: "a.md"}, nested = {id: 2, path: "in/a.md"};
+  const output = {id: 3, path: "a.md"}, another = {id: 4, path: "out/a.md"};
+  const catalog = new Map([input, nested, output, another].map(file => [file.id, file]));
+  const message = {id: 2, input_file_ids: [1, 2, 4], files: [output]};
+  const refs = fileReferences({messages: [{id: 1}, message]}, message, catalog);
+  assert.equal(citedFile(refs, "in/a.md"), undefined);
+  assert.equal(citedFile(refs, "out/a.md"), undefined);
+  assert.equal(citedFile(refs, "in/in/a.md"), nested);
+  assert.equal(citedFile(refs, "in/out/a.md"), another);
+  const only = {...message, input_file_ids: [2], files: []};
+  assert.equal(citedFile(fileReferences({messages: [only]}, only, catalog), "in/a.md"), nested);
 });
 
 test("the same source version can have different recipients and input coverage in one turn", () => {

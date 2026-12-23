@@ -7,7 +7,62 @@ function fileReferences(turn, message, catalog) {
   // without any selection metadata may fall back to earlier attachments.
   const inputs = ids != null ? ids.map(id => catalog.get(id)).filter(Boolean) :
     turn.messages.filter(m => m.id < message.id).flatMap(m => m.files || []);
-  return new Map([...(message.files || []), ...inputs].map(file => [file.path, file]));
+  const refs = new Map();
+  for (const input of inputs) refs.set(input.path, {input});
+  for (const file of message.files || []) {
+    const ref = refs.get(file.path) || {};
+    if (opening) ref.input = file;
+    else {
+      ref.output = file;
+      // The input may belong to an older page still loading in the catalog.
+      if (ids?.includes(file.parent_id) && !catalog.has(file.parent_id)) ref.pendingInput = true;
+    }
+    refs.set(file.path, ref);
+  }
+  return refs;
+}
+
+function citedFile(refs, path, version, line) {
+  const direct = refs.get(path);
+  const scoped = path.startsWith("in/") ? refs.get(path.slice(3))?.input :
+    path.startsWith("out/") ? refs.get(path.slice(4))?.output : null;
+  // A literal subdirectory and a workspace alias can name different files.
+  // Don't silently choose one. An extra in/ or out/ makes the scope explicit.
+  if (direct && scoped) return;
+  if (version != null) return [scoped, direct?.input, direct?.output].find(f => f?.version === Number(version));
+  if (scoped) return scoped;
+  if (!direct || (!line && !path.includes("."))) return;
+  if (line && direct.pendingInput) return;
+  return line ? direct.input || direct.output : direct.output || direct.input;
+}
+
+// An explicit revision may appear on either side of the line range.
+function citationSuffix(text) {
+  let length = 0;
+  function take(pattern) {
+    const match = pattern.exec(text.slice(length));
+    if (match) length += match[0].length;
+    return match;
+  }
+  function revision() {
+    const short = take(/^\s+v(\d+)/);
+    if (short) return {version: short[1]};
+    const tagged = take(/^\s*（v(\d+)(?:[，,]\s*id\s*(\d+))?）/);
+    if (tagged) return {version: tagged[1], id: tagged[2]};
+    const manifest = take(/^\s*（id\s*(\d+)[，,]\s*version\s*(\d+)）/);
+    if (manifest) return {id: manifest[1], version: manifest[2]};
+  }
+  const before = revision();
+  const lines = take(/^(?:[:：]|#L|\s*第\s*)(\d+)(?:(?:-L?|–)(\d+))?(?:\s*行)?/);
+  const after = lines && revision();
+  if ((before && after) || /^(?:\]\(|[\w/\\?#@%=&+-]|\.\w)/.test(text.slice(length))) return;
+  let range = null;
+  if (lines) {
+    const start = Number(lines[1]), end = Number(lines[2] ?? lines[1]);
+    if (start < 1 || end < start || !Number.isSafeInteger(end)) return;
+    range = [start, end];
+  }
+  return {length, range, ...(before || after)};
 }
 
 // File metadata identifies the original publication, not later reuses.
@@ -289,28 +344,37 @@ function createRoomFiles() {
     const paths = [...refs.keys()].filter(p => message.body.includes(p)).sort((a, b) => b.length - a.length);
     if (!paths.length) return;
     const escaped = paths.map(path => path.replace(/[.*+?^$()|[\]\\]/g, "\\$&"));
-    const pattern = new RegExp("(?<![\\w/.-])(" + escaped.join("|") +
-      ")(?![\\w/-]|\\.[a-zA-Z])(?:\\s+v(\\d+))?(?:(?:[:：]|#L|\\s*第\\s*)(\\d+)(?:-L?(\\d+))?(?:\\s*行)?)?", "g");
+    // Leave Markdown links and URL tokens alone, including local file URLs.
+    const skip = String.raw`\[[^\[\]\n]*\]\([^\n)]*\)|//[^\s<>"，。；）]+`;
+    const name = String.raw`(?<![\w/\\.:@?#%=&+-])((?:in/|out/)?(?:${escaped.join("|")}))(?![\w/\\-]|\.\w)`;
+    const pattern = new RegExp(skip + "|" + name, "g");
     const walker = document.createTreeWalker(column.querySelector(".message-body"), NodeFilter.SHOW_TEXT);
     const texts = [];
     while (walker.nextNode()) if (!walker.currentNode.parentElement.closest("pre,a")) texts.push(walker.currentNode);
     for (const node of texts) {
+      const parent = node.parentElement;
+      // Markdown may split a citation at the filename, revision or line number.
+      // Read the adjacent text for context but only replace this node's text.
+      const following = ["code", "strong"].includes(parent.localName) && parent.nextSibling?.nodeValue;
+      const text = node.data + (following || "");
       let offset = 0;
       const fragment = document.createDocumentFragment();
       for (const hit of node.data.matchAll(pattern)) {
-        let file = refs.get(hit[1]);
-        // A same-path edit can name both its input and its output. Later
-        // revisions from the room catalog never change historical citations.
-        if (hit[2] && file?.version !== Number(hit[2])) {
-          file = message.files?.find(f => f.path === hit[1] && f.version === Number(hit[2]));
-        }
-        if (!file || (!hit[3] && !hit[2] && !hit[1].includes("."))) continue;
-        const line = Number(hit[3]), range = line ? [line, Number(hit[4]) || line] : null;
-        const title = line ? "查看 " + file.path + " 第 " + line + " 行" : "查看 " + label(file);
+        const path = hit[1];
+        if (!path || hit.index < offset) continue;
+        const end = hit.index + path.length;
+        const suffix = citationSuffix(text.slice(end));
+        if (!suffix) continue;
+        const {version, id, range} = suffix, line = range?.[0];
+        const file = citedFile(refs, path, version, line);
+        if (!file || (id != null && file.id !== Number(id))) continue;
+        const next = Math.min(end + suffix.length, node.data.length);
+        const title = "查看 " + label(file) + (line ? " 第 " + line + " 行" : "");
         const origin = fileOccurrence(turn, message, file);
-        const link = button(title, () => openFile(file, {view: line ? "full" : null, range, origin}), "anchor", hit[0]);
+        const link = button(title, () => openFile(file, {view: line ? "full" : null, range, origin}),
+                            "anchor", node.data.slice(hit.index, next));
         fragment.append(node.data.slice(offset, hit.index), link);
-        offset = hit.index + hit[0].length;
+        offset = next;
       }
       if (offset) { fragment.append(node.data.slice(offset)); node.replaceWith(fragment); }
     }
@@ -440,6 +504,7 @@ function createRoomFiles() {
     showList();
     if (!current) return;
     pin = range || null;
+    $("#cite").disabled = Boolean(pin); // Wait for this revision's actual line count.
     const unchanged = current.local && current.content === current.parentContent;
     mode = view || (room.selection.edits.has(current.id) ? "edit" : parent && !unchanged ? "diff" : "full");
     if (!parent && (mode === "base" || mode === "diff")) mode = "full";
@@ -457,6 +522,7 @@ function createRoomFiles() {
       if (token !== renderId) return;
       if (mode === "edit") return startEditing(current, text);
       renderPreview(text, base);
+      $("#cite").disabled = false;
       // A reused report has separate publication and handoff histories.
       for (const turnId of new Set([originOf(target).turn_id, target.turn_id])) {
         if (!turnId || turnById(turnId)) continue;
@@ -503,14 +569,14 @@ function createRoomFiles() {
       if (approximate) showFooter("大段改动按区块显示");
       else if (!added && !deleted) showFooter(text === base ? "内容相同" : "仅换行符不同");
     }
-    if (!rows.length) {
-      contents.append(element("p", "empty-file", "空文件"));
-      return;
-    }
-    if (pin && pin[0] > rows.length) {
+    if (pin && pin[1] > rows.length) {
       notify("此版本共 " + rows.length + " 行");
       pin = null;
       updateCite();
+    }
+    if (!rows.length) {
+      contents.append(element("p", "empty-file", "空文件"));
+      return;
     }
     const source = element("div", "source" + (diff ? " comparison" : ""));
     source.style.setProperty("--digits", String(rows.length).length + "ch");

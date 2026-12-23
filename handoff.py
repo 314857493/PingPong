@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from errors import HeadlessPermissionDenied, Problem
+from file_references import FileReferences
 from message_text import control_line, prose_matches
 
 
@@ -280,6 +281,8 @@ class FileJob:
         with tempfile.TemporaryDirectory(dir=parent_dir, prefix="run-") as tmp:
             root = Path(tmp)
             excerpts, partial = self._stage(root, invocation, read_content)
+            invocation.references = FileReferences(root, (f["path"] for f in self.inputs),
+                                                   self.output, self.destination)
             restricted = self.isolated or (agent.adapter.file_workspace_only and bool(self.inputs))
             guidance = self.instructions(agent.adapter, "" if restricted else project,
                                          [] if capabilities.file_input else excerpts)
@@ -288,6 +291,7 @@ class FileJob:
             try:
                 answer = invocation.run(self.actor, guidance + "\n" + prompt, tmp)
             except HeadlessPermissionDenied as exc:
+                invocation.references = None
                 if not self.inputs or not capabilities.file_input or invocation.cancelled:
                     raise
                 notice = inline_notice(self.destination, partial, exc.permission)

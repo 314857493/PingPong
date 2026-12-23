@@ -204,6 +204,7 @@ class Invocation:
         self.model = ""
         self.model_source = ""
         self.delivery = None
+        self.references = None
         self.input_file_ids = []
         self.input_notice = None
         self.output_file = ""

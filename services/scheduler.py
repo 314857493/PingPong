@@ -200,6 +200,9 @@ class Scheduler:
             else:
                 try:
                     body = schedule.accept(step, actor, answer, briefing)
+                    # Only rewrite displayed prose, after consuming both the file and control envelopes.
+                    if body and invocation.references:
+                        body = invocation.references.render(body)
                     step += 1
                     if not body and invocation.input_notice:
                         schedule.input_notices.append({"from": actor, "step": step,

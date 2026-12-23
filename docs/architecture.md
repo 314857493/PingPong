@@ -33,6 +33,7 @@
 | 指定输入文件 | 发送版本 ID 或上传完整 UTF-8 文本。`files: []` 代表明确清空，省略 `files` 代表沿用，`add_files` 追加。 |
 | 新建报告 | 内置 Agent 通过 `[[PP:FILE]]` 与 `[[PP:END_FILE]]` 包住完整文件。文件正文中只有闭合的代码块能包住示例标记。普通命令新建 Markdown 或文本报告时只去除 stdout 的最后一个 LF 或 CRLF。聊天文字在收取文件后单独整理。 |
 | 修改同名文件 | 写入指定的 `out/` 路径或使用完整的文件标记。若同时提供两份，字节必须相同。与原版字节完全相同的纯文本可以原样转交。 |
+| 消息中的文件链接 | [引用转换](../file_references.py)按本次工作目录和交接清单匹配路径，保留输入或交付方向和行号。草稿与最终发言共用此规则，文件内容、围栏代码和调度指令独立处理。首次升级时，系统按房间和当次输入版本为旧链接生成显示文本，保留消息原文。转述其他轮次的临时路径不会绑定到当前同名文件。 |
 | 后台拒绝工具且无答复 | 只有适配器允许文本重试时才重试一次。先销毁第一次的目录，用相同的输入快照和剩余时间在空目录里重试。完整重试成功时保留上次拒绝的提示。重试本身再次报告工具被拒时禁止发布。 |
 | 只能提供节选 | 目标本身缺少部分内容时保留原稿。其他材料被截短时允许提交独立报告，并保留材料限制。 |
 | 再次转交 | `input_notice` 记录本次发言受限情况，`based_on_excerpts` 记录交付版本的来源。原样转交只继承后一项。历史升级沿同一房间、同一路径、同一内容的父版本链回填。 |
@@ -48,7 +49,7 @@
 | 草稿、文件面板 | 重复上传后编辑、在途移除、切换房间、延迟回执 | [composer](../tests/composer.test.cjs)、[review](../tests/review.test.cjs) |
 | 点名、顺序、主持 | 背景与引用、否定与改口、首轮可见历史、追问次数、核验的证据范围 | [邀请范围](../tests/test_invitation_scope.py)、[客户端](../tests/test_invitation_clients.py)、[讨论](../tests/test_discussion.py)、[主持](../tests/test_moderation.py)、[协议](../tests/test_moderation_protocol.py) |
 | 进程与适配器 | 拒绝与成功的对照、失败退出、缺少终态、子进程持有管道、取消 | [真实测试进程](../tests/test_cli_delivery.py)、[协议事件](../tests/test_models.py)、[时限](../tests/test_timeouts.py) |
-| 交接、升级与恢复 | 下一位读到的实际字节、父版本、旧库重开、临时锁下的调用次数 | [交接](../tests/test_handoff.py)、[版本一致性](../tests/test_file_consistency.py)、[调度器](../tests/test_scheduler.py)、[接口](../tests/test_api.py) |
+| 交接、升级与恢复 | 下一位读到的实际字节、父版本、旧库重开、临时锁下的调用次数 | [交接](../tests/test_handoff.py)、[文件引用](../tests/test_reference_delivery.py)、[版本一致性](../tests/test_file_consistency.py)、[调度器](../tests/test_scheduler.py)、[接口](../tests/test_api.py) |
 
 ```sh
 python3 -B -m unittest discover -s tests -q

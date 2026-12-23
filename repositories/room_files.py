@@ -4,6 +4,7 @@ import json
 
 from discussion import Schedule
 from errors import Problem
+from file_references import FileReferences
 from handoff import Document, MAX_INPUT_BYTES, check_names, planned_outputs
 
 
@@ -99,6 +100,27 @@ class RoomFiles:
             """, batch):
                 item = file_view(row)
                 by_id[item.pop("attachment")].setdefault("files", []).append(item)
+
+    def migrate_references(self, runs):
+        """Preserve original text. Only pre-upgrade replies lack an exact invocation match."""
+        rows = self.db.execute("""
+            SELECT m.id, t.room_id, m.body, m.input_file_ids
+            FROM messages m JOIN turns t ON t.id=m.turn_id
+            WHERE m.input_file_ids IS NOT NULL AND instr(m.body, '/run-') > 0
+        """).fetchall()
+        for row in rows:
+            ids = json.loads(row["input_file_ids"])
+            paths = []
+            for i in range(0, len(ids), 500):
+                batch = ids[i:i + 500]
+                marks = ",".join("?" for _ in batch)
+                files = self.db.execute(f"SELECT path FROM room_files WHERE room_id=? AND id IN ({marks})",
+                                        (row["room_id"], *batch))
+                paths.extend(f["path"] for f in files)
+            refs = FileReferences(runs / row["room_id"], paths, legacy=True)
+            rendered = refs.render(row["body"])
+            if rendered != row["body"]:
+                self.db.execute("UPDATE messages SET legacy_reference_body=? WHERE id=?", (rendered, row["id"]))
 
     def select(self, room_id, turn_id, message_id, items, merge=False):
         """A selection, including [], resets the scope. Editing a copy keeps the other documents."""

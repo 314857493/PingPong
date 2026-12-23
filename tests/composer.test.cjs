@@ -232,27 +232,157 @@ test("clear all drops a hidden old version behind a same-path upload", async () 
   assert.equal(review.hasFiles(), false);
 });
 
+function citations({review, document}, turn, message, text = message.body, parent = {}) {
+  const buttons = [];
+  document.createTreeWalker = () => {
+    let read = false;
+    const currentNode = {data: text, parentElement: {closest() {}, ...parent},
+      replaceWith(node) { buttons.push(...node.children.filter(n => n.tag === "button")); }};
+    return {nextNode() { if (read) return false; read = true; return true; }, currentNode};
+  };
+  review.decorate({append() {}, querySelector() {}}, message, turn);
+  return buttons;
+}
+
 test("a later revision never turns an old prediction into a link", () => {
-  const {review, document} = client();
+  const app = client(), {review} = app;
   const file = {id: 4, room_id: roomId, path: "orders.py", version: 1, actor: "you"};
   const edit = {...file, id: 5, version: 2}, later = {...file, id: 6, version: 3};
   const reply = {id: 2, input_file_ids: [4], files: [edit], body: "orders.py v1:3 orders.py v2:4 orders.py v3:5"};
   const turn = {id: 1, messages: [{id: 1, files: [file]}, reply]};
-  function links() {
-    let result;
-    document.createTreeWalker = () => {
-      let read = false;
-      return {nextNode() { if (read) return false; read = true; return true; },
-        currentNode: {data: reply.body, parentElement: {closest() {}}, replaceWith(node) { result = node; }}};
-    };
-    review.decorate({append() {}, querySelector() {}}, reply, turn);
-    return result.children.filter(n => n.tag === "button").map(n => n.textContent);
-  }
+  const links = () => citations(app, turn, reply).map(n => n.textContent);
   review.sync({input_file_ids: [5], turns: [turn]}, false, true);
   const expected = ["orders.py v1:3", "orders.py v2:4"];
   assert.deepEqual(links(), expected);
   review.sync({input_file_ids: [6], turns: [{id: 2, messages: [{id: 3, files: [later]}]}]}, false, true);
   assert.deepEqual(links(), expected);
+});
+
+test("the delivered filename opens the same revision as its card, while lines default to the reviewed input", () => {
+  const app = client();
+  const before = {id: 121, room_id: roomId, path: "stock.csv", version: 2, actor: "agy", message_id: 232, turn_id: 112};
+  const after = {...before, id: 122, version: 3, parent_id: 121, actor: "cursor", message_id: 234};
+  const message = {id: 234, actor: "cursor", input_file_ids: [121], files: [after], body: "已按出库单扣减库存，交付 stock.csv。"};
+  const turn = {id: 112, messages: [{id: 232, files: [before]}, message]};
+  app.setTurns([turn]);
+  app.review.sync({input_file_ids: [122], turns: [turn]}, false, true);
+  const [link] = citations(app, turn, message);
+  assert.equal(link.title, "查看 stock.csv · v3");
+  link.onclick();
+  const version = () => app.$("#version").querySelector("span").textContent;
+  assert.equal(version(), "v2 → v3");
+  message.body = "stock.csv:3 stock.csv v3:3 in/stock.csv:3 out/stock.csv:3 stock.csv v2";
+  const actual = citations(app, turn, message).map(button => { button.onclick(); return version(); });
+  assert.deepEqual(actual, ["v2", "v3", "v2", "v3", "v2"]);
+  // Inline Markdown splits the filename and its explicit version into two nodes.
+  for (const localName of ["code", "strong"]) {
+    const inline = nodeValue => citations(app, turn, message, "stock.csv", {localName, nextSibling: {nodeValue}});
+    const [pinned] = inline(" v2:3。");
+    assert.equal(pinned.textContent, "stock.csv");
+    pinned.onclick();
+    assert.equal(version(), "v2");
+    assert.equal(app.$("#cite").title, "引用第 3 行");
+    assert.equal(inline(" v4").length, 0);
+    assert.equal(inline("（v4）").length, 0);
+    assert.equal(inline("（v2，id 122）").length, 0);
+    inline("（v2，id 121）第 2–4 行")[0].onclick();
+    assert.equal(version(), "v2");
+    assert.equal(app.$("#cite").title, "引用第 2–4 行");
+    assert.equal(inline("](file:///other/stock.csv)").length, 0);
+  }
+  message.body = "stock.csv（v3）第 2–4 行，stock.csv（v4），stock.csv（v2，id 122）。";
+  const plain = citations(app, turn, message);
+  assert.equal(plain.length, 1);
+  plain[0].onclick();
+  assert.equal(version(), "v3");
+  assert.equal(app.$("#cite").title, "引用第 2–4 行");
+});
+
+test("revision and file ID constrain both sides of a line range across inline Markdown", () => {
+  const app = client();
+  const before = {id: 121, path: "stock.csv", version: 2, room_id: roomId};
+  const after = {...before, id: 122, version: 3, parent_id: 121};
+  const message = {id: 2, input_file_ids: [121], files: [after], body:
+    "stock.csv:3（v3，id 122） stock.csv#L2-L4 v2，in/stock.csv:3（v3，id 122） out/stock.csv:3（v3，id 121）"};
+  const turn = {id: 1, messages: [{id: 1, files: [before]}, message]};
+  app.review.sync({turns: [turn]}, false, true);
+  assert.deepEqual(citations(app, turn, message).map(b => b.title),
+    ["查看 stock.csv · v3 第 3 行", "查看 stock.csv · v2 第 2 行"]);
+  for (const localName of ["code", "strong"]) {
+    const inline = (text, nodeValue) => citations(app, turn, message, text, {localName, nextSibling: {nodeValue}});
+    assert.equal(inline("stock.csv:3", "（v3，id 122）")[0].title, "查看 stock.csv · v3 第 3 行");
+    assert.equal(inline("stock.csv:3", "（id 122，version 3）")[0].title, "查看 stock.csv · v3 第 3 行");
+    assert.equal(inline("in/stock.csv:3", "（id 122，version 3）").length, 0);
+    assert.equal(inline("stock.csv v2", ":3")[0].title, "查看 stock.csv · v2 第 3 行");
+    assert.equal(inline("in/stock.csv:3", "（v3）").length, 0);
+    assert.equal(inline("stock.csv:3", "（v3，id 121）").length, 0);
+    assert.equal(inline("stock.csv:3", " v4").length, 0);
+  }
+});
+
+test("only ranges within the loaded revision may be cited, including empty and short files", async () => {
+  const app = client({content: url => url.endsWith("/1") ? "a\nb\nc\nd\n" : ""});
+  const files = ["four.csv", "empty.csv"].map((path, i) =>
+    ({path, id: i + 1, room_id: roomId, actor: "you", version: 1}));
+  const message = {id: 2, actor: "agy", input_file_ids: [1, 2], body:
+    "in/four.csv:2-4 in/four.csv:1-999 in/four.csv:5 in/empty.csv:1"};
+  const turn = {id: 1, messages: [{id: 1, files}, message]};
+  app.setTurns([turn]);
+  app.review.sync({turns: [turn]}, false, true);
+  const links = citations(app, turn, message);
+  assert.equal(links.length, 4);
+  for (const [i, link] of links.entries()) {
+    const loaded = link.onclick();
+    const cite = app.$("#cite");
+    assert.equal(cite.disabled, true);
+    await loaded;
+    assert.equal(cite.disabled, false);
+    assert.equal(cite.title, i ? "引用" : "引用第 2–4 行");
+  }
+  message.body = "in/four.csv:0 in/four.csv:1-0 in/four.csv#L4-L2 in/four.csv 第 3–1 行";
+  assert.equal(citations(app, turn, message).length, 0);
+});
+
+test("workspace references open the pinned file and the exact line range including Chinese paths", () => {
+  const app = client();
+  const files = ["stock.csv", "receipt.json", "acceptance.csv", "目录/中文 报告.csv"].map((path, i) =>
+    ({id: 122 + i, room_id: roomId, path, version: i ? 1 : 3, actor: "you"}));
+  const message = {id: 244, input_file_ids: files.map(file => file.id),
+    body: "`in/stock.csv`（v3，id 122）第 2–4 行。`in/receipt.json`（v1，id 123）第 1 行。in/acceptance.csv:1-4，in/目录/中文 报告.csv:2"};
+  const turn = {id: 114, messages: [{id: 240, files}, message]};
+  app.review.sync({input_file_ids: message.input_file_ids, turns: [turn]}, false, true);
+  const [stock, receipt, paths] = message.body.split("。");
+  function inline(text) {
+    const [, name, nodeValue] = text.split("`");
+    return citations(app, turn, message, name, {localName: "code", nextSibling: {nodeValue}});
+  }
+  const buttons = [...inline(stock), ...inline(receipt), ...citations(app, turn, message, paths)];
+  assert.deepEqual(buttons.map(b => b.textContent),
+    ["in/stock.csv", "in/receipt.json", "in/acceptance.csv:1-4", "in/目录/中文 报告.csv:2"]);
+  buttons[0].onclick();
+  assert.equal(app.$("#cite").title, "引用第 2–4 行");
+  buttons[1].onclick();
+  assert.equal(app.$("#cite").title, "引用第 1 行");
+  buttons[2].onclick();
+  assert.equal(app.$("#cite").title, "引用第 1–4 行");
+  buttons[3].onclick();
+  assert.equal(app.$("#filepath").textContent, "目录/中文 报告.csv");
+  assert.equal(app.$("#cite").title, "引用第 2 行");
+});
+
+test("workspace links never take a filename from a longer path, URL, or an unreceived version", () => {
+  const app = client();
+  const file = {id: 1, room_id: roomId, path: "stock.csv", version: 1, actor: "you"};
+  const report = {...file, id: 2, path: "report.md"};
+  const message = {id: 2, input_file_ids: [1], files: [report], body: [
+    "file:///tmp/in/stock.csv#L3", "https://example.com/in/stock.csv", "https://example.com/?q=in/stock.csv",
+    "[stock.csv](file:///tmp/other.csv)", "abc/in/stock.csv", "../in/stock.csv", "C:\\tmp\\stock.csv",
+    "in/stock.csv.bak", "in/stock.csv.1", "in/stock.csv/child", "other-stock.csv", "stock.csv?raw=1",
+    "in/stock.csv v2:3", "out/stock.csv", "in/report.md", "out/report.md#L1-L4"
+  ].join(" ")};
+  const turn = {id: 1, messages: [{id: 1, files: [file]}, message]};
+  app.review.sync({input_file_ids: [1, 2], turns: [turn]}, false, true);
+  assert.deepEqual(citations(app, turn, message).map(link => link.textContent), ["out/report.md#L1-L4"]);
 });
 
 test("a delayed SSE selection cannot undo a POST, but an older turn retry still updates it", async () => {

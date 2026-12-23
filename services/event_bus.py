@@ -55,6 +55,8 @@ class EventBus:
 
     def progress(self, turn_id, actor, invocation, text, model):
         body = visible_draft(text)
+        if invocation.references:
+            body = invocation.references.render(body, streaming=True)
         with self.streaming:
             if invocation.cancelled or self.closing:
                 return

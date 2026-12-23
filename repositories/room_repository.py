@@ -16,7 +16,8 @@ def now():
 
 
 def message_view(row):
-    data = {k: row[k] for k in ("id", "actor", "body", "created", "model", "model_source")}
+    data = {k: row[k] for k in ("id", "actor", "created", "model", "model_source")}
+    data["body"] = row["legacy_reference_body"] or row["body"]
     if row["background"]:
         data["background"] = row["background"]
     if row["input_file_ids"]:
@@ -63,7 +64,7 @@ class RoomRepository:
                 id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
                 actor TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL,
                 model TEXT NOT NULL DEFAULT '', model_source TEXT NOT NULL DEFAULT '', input_file_ids TEXT,
-                input_notice TEXT, background TEXT
+                input_notice TEXT, background TEXT, legacy_reference_body TEXT
             );
             CREATE INDEX IF NOT EXISTS turn_messages ON messages(turn_id, id);
         """)
@@ -86,6 +87,9 @@ class RoomRepository:
                 if column not in message_columns:
                     self.db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
             self.files.migrate()
+            if "legacy_reference_body" not in message_columns:
+                self.db.execute("ALTER TABLE messages ADD COLUMN legacy_reference_body TEXT")
+                self.files.migrate_references(self.runs)
             self.db.execute("UPDATE turns SET status='failed', error=? WHERE status='running'",
                             ("本地服务在答复途中退出。可以从这一位继续。",))
 
@@ -146,7 +150,8 @@ class RoomRepository:
         if message_ids is not None:
             marks = ",".join("?" for _ in message_ids)
             selected = self.db.execute(f"""
-                SELECT id,turn_id,actor,body,background,input_notice,input_file_ids FROM messages
+                SELECT id,turn_id,actor,COALESCE(legacy_reference_body,body) AS body,
+                       background,input_notice,input_file_ids FROM messages
                 WHERE turn_id=? AND id>? AND id IN ({marks}) ORDER BY id
             """, (turn_id, opening["id"], *message_ids)).fetchall()
             if len(selected) != len(message_ids):
@@ -154,7 +159,8 @@ class RoomRepository:
             return [history_item(row) for row in (opening, *selected)]
         latest = turn_id - 1 if independent else turn_id
         history = self.db.execute("""
-            SELECT m.id,m.turn_id,m.actor,m.body,m.background,m.input_notice FROM messages m JOIN turns t ON t.id=m.turn_id
+            SELECT m.id,m.turn_id,m.actor,COALESCE(m.legacy_reference_body,m.body) AS body,m.background,m.input_notice
+            FROM messages m JOIN turns t ON t.id=m.turn_id
             WHERE t.room_id=? AND t.id<=?
               AND (t.id=? OR m.id<=(SELECT context_id FROM turns WHERE id=?))
             ORDER BY t.id DESC,m.id DESC LIMIT 150
@@ -196,7 +202,7 @@ class RoomRepository:
                 where, params = "t.id IN (" + ",".join("?" for _ in ids) + ")", ids
             for row in self.db.execute(f"""
                 SELECT m.turn_id, m.id, m.actor, m.body, m.background, m.created, m.model, m.model_source,
-                       m.input_file_ids, m.input_notice,
+                       m.input_file_ids, m.input_notice, m.legacy_reference_body,
                        f.id AS file_id, f.room_id, f.path, f.version, f.parent_id, f.sha256, f.size,
                        f.message_id, author.actor AS author, author.turn_id AS source_turn, author.created AS published,
                        f.based_on_excerpts
